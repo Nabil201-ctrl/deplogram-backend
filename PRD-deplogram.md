@@ -1,15 +1,15 @@
-# Deplogram — Product Requirements Document (PRD)
+# NairaCloud — Product Requirements Document (PRD)
 
 **Status:** MVP in development  
-**Operator:** REKTINA  
-**Sources:** `deplogram-backend` (NestJS API), `deplogram-web` (Next.js marketing site + "Your Galley" dashboard), `docs/BACKEND_ARCHITECTURE_AND_API_CONTRACT.txt`, `docs/product-blueprint.md`  
+**Operator:** NairaCloud  
+**Sources:** `nairacloud-backend` (NestJS API), `nairacloud-web` (Next.js marketing site + "Your Galley" dashboard), `docs/BACKEND_ARCHITECTURE_AND_API_CONTRACT.txt`, `docs/product-blueprint.md`  
 **Document date:** 2026-11-21
 
 ---
 
 ## 1. Product definition
 
-**Deplogram** is a lightweight developer cloud focused on **deployment** as the core product. It is not positioned as a giant cloud provider or general-purpose website host.
+**NairaCloud** is a lightweight developer cloud focused on **deployment** as the core product. It is not positioned as a giant cloud provider or general-purpose website host.
 
 The flow is: **source → runtime → configure → deploy → live**.
 
@@ -34,8 +34,8 @@ The flow is: **source → runtime → configure → deploy → live**.
 
 | Service | Repo | Stack | Hosting | Entry | Status |
 |---------|------|-------|---------|-------|--------|
-| Deplogram Backend API | `/root/deplogram-backend` | NestJS 12 + Express 5, TypeScript 6 (ESM) | Vercel serverless (`@vercel/node`, single `api/index.ts` function) | `https://deplogram-backend.vercel.app` | Reachable (500 on `/api/docs-json` — degraded or no env vars set) |
-| Deplogram Web (marketing + dashboard) | `/root/deplogram-web` | Next.js (Turbopack), Bun | Render (`https://deplogram.onrender.com`) | `https://deplogram.onrender.com` | **Online (200)** |
+| NairaCloud Backend API | `/root/nairacloud-backend` | NestJS 12 + Express 5, TypeScript 6 (ESM) | Vercel serverless (`@vercel/node`, single `api/index.ts` function) | `https://nairacloud-backend.vercel.app` | Reachable (500 on `/api/docs-json` — degraded or no env vars set) |
+| NairaCloud Web (marketing + dashboard) | `/root/nairacloud-web` | Next.js (Turbopack), Bun | Render (`https://nairacloud.onrender.com`) | `https://nairacloud.onrender.com` | **Online (200)** |
 | Local dev — backend | — | `npm run start:dev` | localhost:3000 | `http://localhost:3000` | Not running |
 | Local dev — web | — | `bun dev` | localhost:3000 | `http://localhost:3000` | Not running |
 

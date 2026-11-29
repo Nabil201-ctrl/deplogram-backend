@@ -396,7 +396,7 @@ export class InMemoryDatabase implements Database {
     ).join('');
     return {
       secret,
-      otpauthUrl: `otpauth://totp/Deplogram:${encodeURIComponent(userId)}?secret=${secret}`,
+      otpauthUrl: `otpauth://totp/NairaCloud:${encodeURIComponent(userId)}?secret=${secret}`,
     };
   }
 

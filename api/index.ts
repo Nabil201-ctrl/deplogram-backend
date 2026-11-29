@@ -1,5 +1,5 @@
 /**
- * Vercel serverless entry point for the Deplogram NestJS backend.
+ * Vercel serverless entry point for the NairaCloud NestJS backend.
  *
  * Bootstraps the Nest application once (cached across cold starts) and
  * forwards every incoming request to it. OpenAPI / Swagger UI is served at

@@ -46,7 +46,7 @@ export class WebhooksService {
       throw new UnprocessableEntityException('Use a full address starting with https://');
     }
     if (/localhost|127\.0\.0\.1/.test(url)) {
-      throw new UnprocessableEntityException("Deplogram can't reach localhost — use a public address or a tunnel.");
+      throw new UnprocessableEntityException("NairaCloud can't reach localhost — use a public address or a tunnel.");
     }
     return { status: 200, durationMs: 180 + Math.floor(Math.random() * 300), error: null };
   }

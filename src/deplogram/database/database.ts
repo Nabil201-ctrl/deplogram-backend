@@ -1,5 +1,5 @@
 /**
- * Persistence abstraction for the Deplogram backend.
+ * Persistence abstraction for the NairaCloud backend.
  *
  * The default engine (`InMemoryDatabase`) keeps everything in Maps and is used
  * when no `DATABASE_URL` is provided. When `DATABASE_URL` is set (Postgres,

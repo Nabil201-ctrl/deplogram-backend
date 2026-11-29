@@ -544,7 +544,7 @@ export class PostgresDatabase implements Database {
 
   async setupTwoFactor(userId: string): Promise<TwoFactorSetupDto> {
     const secret = Array.from({ length: 32 }, () => 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'[Math.floor(Math.random() * 32)]).join('');
-    return { secret, otpauthUrl: `otpauth://totp/Deplogram:${encodeURIComponent(userId)}?secret=${secret}` };
+    return { secret, otpauthUrl: `otpauth://totp/NairaCloud:${encodeURIComponent(userId)}?secret=${secret}` };
   }
 
   async enableTwoFactor(userId: string, code: string): Promise<{ recoveryCodes: string[] }> {

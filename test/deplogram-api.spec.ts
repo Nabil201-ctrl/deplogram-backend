@@ -3,7 +3,7 @@ import request from 'supertest';
 import { AppModule } from './../src/app.module.js';
 import { configureApp } from './../src/app-config.js';
 
-describe('Deplogram dashboard API surface (frontend contract)', () => {
+describe('NairaCloud dashboard API surface (frontend contract)', () => {
   let app: any;
   let agent: any;
   let module: TestingModule;

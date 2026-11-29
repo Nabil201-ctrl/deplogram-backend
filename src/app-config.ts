@@ -33,9 +33,9 @@ export function configureApp(app: INestApplication): void {
   app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true }));
 
   const config = new DocumentBuilder()
-    .setTitle('Deplogram API')
+    .setTitle('NairaCloud API')
     .setDescription(
-      'Backend API for the Deplogram deployment platform. Contract defined by deplogram-web.',
+      'Backend API for the NairaCloud deployment platform. Contract defined by nairacloud-web.',
     )
     .setVersion('1.0.0')
     .addTag('auth', 'Sign-up / sign-in / sign-out and current viewer')
@@ -63,10 +63,10 @@ export function configureApp(app: INestApplication): void {
   // `ApiCookieAuth('deplogram_session')` on every protected route.
   (document.components ??= {} as any).securitySchemes = {
     ...(document.components?.securitySchemes ?? {}),
-    deplogram_session: {
+    de: {
       type: 'apiKey',
       in: 'cookie',
-      name: 'deplogram_session',
+      name: 'nairacloud_session',
       description:
         'Signed session cookie. Obtain it by signing in at POST /v1/auth/sign-in or signing up at POST /v1/auth/sign-up.',
     },
@@ -82,7 +82,7 @@ export function configureApp(app: INestApplication): void {
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <title>Deplogram API — Swagger UI</title>
+  <title>NairaCloud API — Swagger UI</title>
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.9.1/swagger-ui.css" />
   <style>html { box-sizing: border-box; overflow-y: scroll; } *, *:before, *:after { box-sizing: inherit; } body { margin: 0; background: #fafafa; }</style>
 </head>

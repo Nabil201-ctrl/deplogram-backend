@@ -34,11 +34,11 @@ import {
 import { requireUser } from '../auth/require-auth.js';
 
 /**
- * Deplogram's platform APIs (OTP, Email, Image transform, QR): usage, recent
+ * NairaCloud's platform APIs (OTP, Email, Image transform, QR): usage, recent
  * requests, "Try it", and API keys. Scoped to the signed-in user.
  */
 @ApiTags('apis')
-@ApiCookieAuth('deplogram_session')
+@ApiCookieAuth('nairacloud_session')
 @Controller('v1/apis')
 export class ApisController {
   constructor(private readonly apis: ApisService) {}

@@ -38,7 +38,7 @@ describe('AppController', () => {
 
   describe('root', () => {
     it('returns the greeting from the app service', () => {
-      expect(appController.getHello()).toBe('Deplogram Backend API');
+      expect(appController.getHello()).toBe('NairaCloud Backend API');
     });
   });
 });

@@ -10,9 +10,9 @@ async function main(): Promise<void> {
   await app.init();
 
   const config = new DocumentBuilder()
-    .setTitle('Deplogram API')
+    .setTitle('NairaCloud API')
     .setDescription(
-      'Backend API for the Deplogram deployment platform. Contract defined by deplogram-web.',
+      'Backend API for the NairaCloud deployment platform. Contract defined by nairacloud-web.',
     )
     .setVersion('1.0.0')
     .addTag('auth', 'Sign-up / sign-in / sign-out and current viewer')

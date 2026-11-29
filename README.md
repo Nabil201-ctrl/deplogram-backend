@@ -1,12 +1,12 @@
-# deplogram-backend
+# nairacloud-backend
 
 > Full architecture, API contract, data model, deployment-engine notes, frontend
 > integration status and known gaps: see
 > [`docs/BACKEND_ARCHITECTURE_AND_API_CONTRACT.txt`](docs/BACKEND_ARCHITECTURE_AND_API_CONTRACT.txt).
 
-A [NestJS](https://docs.nestjs.com) backend for Deplogram. It serves two kinds of routes:
+A [NestJS](https://docs.nestjs.com) backend for NairaCloud. It serves two kinds of routes:
 
-- the platform's `/v1/*` API — the contract the web frontend (`deplogram-web`) talks to, and
+- the platform's `/v1/*` API — the contract the web frontend (`nairacloud-web`) talks to, and
 - a handful of `/utils/*` and `/auth/*` routes used by the browser's developer tools.
 
 ## Running

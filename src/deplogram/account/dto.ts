@@ -94,7 +94,7 @@ export class TwoFactorSetupDto {
   @ApiProperty({ example: 'JBSWY3DPEHPK3PXP' })
   secret: string;
 
-  @ApiProperty({ example: 'otpauth://totp/Deplogram:user@deplogram.app?secret=JBSWY3DPEHPK3PXP' })
+  @ApiProperty({ example: 'otpauth://totp/NairaCloud:user@nairacloud.app?secret=JBSWY3DPEHPK3PXP' })
   otpauthUrl: string;
 }
 
