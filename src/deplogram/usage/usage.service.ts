@@ -84,10 +84,10 @@ export class UsageService {
       const dayStart = today.getTime() - day * DAY_MS;
       requests.push({
         date: new Date(dayStart).toISOString().slice(0, 10),
-        requests: this.countRequests(dayStart, dayStart + DAY_MS, projectIds),
-        previous: this.countRequests(
+        requests: await this.countRequests(dayStart, dayStart + DAY_MS, projectIds),
+        previous: await this.countRequests(
           shiftMonths(dayStart, -1),
-          dayStart + DAY_MS,
+          shiftMonths(dayStart + DAY_MS, -1),
           projectIds,
         ),
       });
@@ -134,7 +134,7 @@ export class UsageService {
       limits,
       requests,
       builds,
-      bandwidthByProject: this.bandwidthByProject(start, end, projectIds, projects),
+      bandwidthByProject: await this.bandwidthByProject(start, end, projectIds, projects),
       storageByKind: [
         { kind: 'container', bytes: 0 },
         { kind: 'static', bytes: 0 },
@@ -163,18 +163,21 @@ export class UsageService {
     }
   }
 
-  private countRequests(_start: number, _end: number, _projectIds: Set<string>): number {
-    // Request traffic is appended to the access log by the runtime/proxy, not by
-    // this dashboard backend. The in-memory engine starts empty per workspace.
-    return 0;
+  private async countRequests(start: number, end: number, projectIds: Set<string>): Promise<number> {
+    const requests = await this.db.getRequests();
+    return requests.filter((point) => {
+      const at = Date.parse(point.at);
+      return projectIds.has(point.projectId) && at >= start && at < end;
+    }).length;
   }
 
-  private bandwidthByProject(
+  private async bandwidthByProject(
     _start: number,
     _end: number,
     _projectIds: Set<string>,
-    projects: import('../types.js').Project[],
-  ): Usage['bandwidthByProject'] {
+    _projects: import('../types.js').Project[],
+  ): Promise<Usage['bandwidthByProject']> {
+    // TrafficPoint currently has no response-byte field. Do not fabricate bandwidth.
     return [];
   }
 }
