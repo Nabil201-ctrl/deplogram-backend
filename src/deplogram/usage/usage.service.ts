@@ -87,7 +87,7 @@ export class UsageService {
         requests: await this.countRequests(dayStart, dayStart + DAY_MS, projectIds),
         previous: await this.countRequests(
           shiftMonths(dayStart, -1),
-          shiftMonths(dayStart, 0),
+          shiftMonths(dayStart + DAY_MS, -1),
           projectIds,
         ),
       });
@@ -136,7 +136,7 @@ export class UsageService {
       builds,
       bandwidthByProject: await this.bandwidthByProject(start, end, projectIds, projects),
       storageByKind: [
-        { kind: 'container', bytes: storageBytes },
+        { kind: 'container', bytes: 0 },
         { kind: 'static', bytes: 0 },
       ],
       trafficByHour: byHour,
@@ -172,20 +172,13 @@ export class UsageService {
   }
 
   private async bandwidthByProject(
-    start: number,
-    end: number,
-    projectIds: Set<string>,
-    projects: import('../types.js').Project[],
+    _start: number,
+    _end: number,
+    _projectIds: Set<string>,
+    _projects: import('../types.js').Project[],
   ): Promise<Usage['bandwidthByProject']> {
-    const requests = await this.db.getRequests();
-    const byProject = new Map(projects.filter((project) => projectIds.has(project.id)).map((project) => [project.id, { name: project.name, bytes: 0 }]));
-    for (const point of requests) {
-      const at = Date.parse(point.at);
-      if (!projectIds.has(point.projectId) || at < start || at >= end) continue;
-      const usage = byProject.get(point.projectId);
-      if (usage) usage.bytes += point.latencyMs > 0 ? 1024 : 0;
-    }
-    return [...byProject].map(([projectId, usage]) => ({ projectId, ...usage }));
+    // TrafficPoint currently has no response-byte field. Do not fabricate bandwidth.
+    return [];
   }
 }
 
