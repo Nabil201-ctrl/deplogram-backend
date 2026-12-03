@@ -84,10 +84,10 @@ export class UsageService {
       const dayStart = today.getTime() - day * DAY_MS;
       requests.push({
         date: new Date(dayStart).toISOString().slice(0, 10),
-        requests: this.countRequests(dayStart, dayStart + DAY_MS, projectIds),
-        previous: this.countRequests(
+        requests: await this.countRequests(dayStart, dayStart + DAY_MS, projectIds),
+        previous: await this.countRequests(
           shiftMonths(dayStart, -1),
-          dayStart + DAY_MS,
+          shiftMonths(dayStart, 0),
           projectIds,
         ),
       });
@@ -134,9 +134,9 @@ export class UsageService {
       limits,
       requests,
       builds,
-      bandwidthByProject: this.bandwidthByProject(start, end, projectIds, projects),
+      bandwidthByProject: await this.bandwidthByProject(start, end, projectIds, projects),
       storageByKind: [
-        { kind: 'container', bytes: 0 },
+        { kind: 'container', bytes: storageBytes },
         { kind: 'static', bytes: 0 },
       ],
       trafficByHour: byHour,
@@ -163,19 +163,29 @@ export class UsageService {
     }
   }
 
-  private countRequests(_start: number, _end: number, _projectIds: Set<string>): number {
-    // Request traffic is appended to the access log by the runtime/proxy, not by
-    // this dashboard backend. The in-memory engine starts empty per workspace.
-    return 0;
+  private async countRequests(start: number, end: number, projectIds: Set<string>): Promise<number> {
+    const requests = await this.db.getRequests();
+    return requests.filter((point) => {
+      const at = Date.parse(point.at);
+      return projectIds.has(point.projectId) && at >= start && at < end;
+    }).length;
   }
 
-  private bandwidthByProject(
-    _start: number,
-    _end: number,
-    _projectIds: Set<string>,
+  private async bandwidthByProject(
+    start: number,
+    end: number,
+    projectIds: Set<string>,
     projects: import('../types.js').Project[],
-  ): Usage['bandwidthByProject'] {
-    return [];
+  ): Promise<Usage['bandwidthByProject']> {
+    const requests = await this.db.getRequests();
+    const byProject = new Map(projects.filter((project) => projectIds.has(project.id)).map((project) => [project.id, { name: project.name, bytes: 0 }]));
+    for (const point of requests) {
+      const at = Date.parse(point.at);
+      if (!projectIds.has(point.projectId) || at < start || at >= end) continue;
+      const usage = byProject.get(point.projectId);
+      if (usage) usage.bytes += point.latencyMs > 0 ? 1024 : 0;
+    }
+    return [...byProject].map(([projectId, usage]) => ({ projectId, ...usage }));
   }
 }
 
