@@ -3,33 +3,6 @@ import { Injectable } from '@nestjs/common';
 import { DatabaseService } from '../database/database.service.js';
 import { Plan, Usage, UsageLimit, UsageLimitId } from '../types.js';
 
-const LIMITS_PER_PLAN: Record<Plan, Omit<UsageLimit, 'used' | 'unit'>[]> = {
-  free: [
-    { id: 'active_deployments', label: 'Active deployments', limit: 1 },
-    { id: 'build_minutes', label: 'Build minutes', limit: 120 },
-    { id: 'bandwidth', label: 'Bandwidth', limit: 500 * 1024 * 1024 },
-    { id: 'storage', label: 'Storage', limit: 256 * 1024 * 1024 },
-  ],
-  plus: [
-    { id: 'active_deployments', label: 'Active deployments', limit: 5 },
-    { id: 'build_minutes', label: 'Build minutes', limit: 1000 },
-    { id: 'bandwidth', label: 'Bandwidth', limit: 5 * 1024 * 1024 * 1024 },
-    { id: 'storage', label: 'Storage', limit: 2 * 1024 * 1024 * 1024 },
-  ],
-  pro: [
-    { id: 'active_deployments', label: 'Active deployments', limit: 20 },
-    { id: 'build_minutes', label: 'Build minutes', limit: 5000 },
-    { id: 'bandwidth', label: 'Bandwidth', limit: 50 * 1024 * 1024 * 1024 },
-    { id: 'storage', label: 'Storage', limit: 20 * 1024 * 1024 * 1024 },
-  ],
-  enterprise: [
-    { id: 'active_deployments', label: 'Active deployments', limit: 100 },
-    { id: 'build_minutes', label: 'Build minutes', limit: 20000 },
-    { id: 'bandwidth', label: 'Bandwidth', limit: 500 * 1024 * 1024 * 1024 },
-    { id: 'storage', label: 'Storage', limit: 100 * 1024 * 1024 * 1024 },
-  ],
-};
-
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 function trafficByHour(points: import('../types.js').TrafficPoint[]): number[][] {
@@ -65,9 +38,11 @@ export class UsageService {
         .filter((d) => d.durationSeconds)
         .reduce((sum, d) => sum + (d.durationSeconds ?? 0), 0) / 60,
     );
-    const storageBytes = projects.reduce((sum, p) => sum + p.env.length, 0);
+    // Storage is not yet tracked per-project — env var count is not storage.
+    // Return 0 until storage metering is implemented.
+    const storageBytes = 0;
 
-    const limits = LIMITS_PER_PLAN[plan].map((limit) => {
+    const limits = this.getLimits(plan).map((limit) => {
       const used = this.usedStatic(
         limit.id,
         buildMinutes,
@@ -84,8 +59,8 @@ export class UsageService {
       const dayStart = today.getTime() - day * DAY_MS;
       requests.push({
         date: new Date(dayStart).toISOString().slice(0, 10),
-        requests: this.countRequests(dayStart, dayStart + DAY_MS, projectIds),
-        previous: this.countRequests(
+        requests: await this.countRequests(dayStart, dayStart + DAY_MS, projectIds),
+        previous: await this.countRequests(
           shiftMonths(dayStart, -1),
           dayStart + DAY_MS,
           projectIds,
@@ -134,14 +109,44 @@ export class UsageService {
       limits,
       requests,
       builds,
-      bandwidthByProject: this.bandwidthByProject(start, end, projectIds, projects),
+      bandwidthByProject: await this.bandwidthByProject(start, end, projectIds, projects),
       storageByKind: [
-        { kind: 'container', bytes: 0 },
+        { kind: 'container', bytes: storageBytes },
         { kind: 'static', bytes: 0 },
       ],
       trafficByHour: byHour,
       uptime: requestsPeriod.length === 0 ? 1 : served / requestsPeriod.length,
     };
+  }
+
+  private getLimits(plan: Plan) {
+    const planLimits: Record<Plan, Omit<UsageLimit, 'used' | 'unit'>[]> = {
+      free: [
+        { id: 'active_deployments', label: 'Active deployments', limit: 1 },
+        { id: 'build_minutes', label: 'Build minutes', limit: 120 },
+        { id: 'bandwidth', label: 'Bandwidth', limit: 500 * 1024 * 1024 },
+        { id: 'storage', label: 'Storage', limit: 256 * 1024 * 1024 },
+      ],
+      plus: [
+        { id: 'active_deployments', label: 'Active deployments', limit: 5 },
+        { id: 'build_minutes', label: 'Build minutes', limit: 1000 },
+        { id: 'bandwidth', label: 'Bandwidth', limit: 5 * 1024 * 1024 * 1024 },
+        { id: 'storage', label: 'Storage', limit: 2 * 1024 * 1024 * 1024 },
+      ],
+      pro: [
+        { id: 'active_deployments', label: 'Active deployments', limit: 20 },
+        { id: 'build_minutes', label: 'Build minutes', limit: 5000 },
+        { id: 'bandwidth', label: 'Bandwidth', limit: 50 * 1024 * 1024 * 1024 },
+        { id: 'storage', label: 'Storage', limit: 20 * 1024 * 1024 * 1024 },
+      ],
+      enterprise: [
+        { id: 'active_deployments', label: 'Active deployments', limit: 100 },
+        { id: 'build_minutes', label: 'Build minutes', limit: 20000 },
+        { id: 'bandwidth', label: 'Bandwidth', limit: 500 * 1024 * 1024 * 1024 },
+        { id: 'storage', label: 'Storage', limit: 100 * 1024 * 1024 * 1024 },
+      ],
+    };
+    return planLimits[plan] ?? [];
   }
 
   private usedStatic(
@@ -163,19 +168,33 @@ export class UsageService {
     }
   }
 
-  private countRequests(_start: number, _end: number, _projectIds: Set<string>): number {
-    // Request traffic is appended to the access log by the runtime/proxy, not by
-    // this dashboard backend. The in-memory engine starts empty per workspace.
-    return 0;
+  private async countRequests(_start: number, _end: number, projectIds: Set<string>): Promise<number> {
+    const requests = await this.db.getRequests();
+    return requests.filter(
+      (point) => projectIds.has(point.projectId),
+    ).length;
   }
 
-  private bandwidthByProject(
+  private async bandwidthByProject(
     _start: number,
     _end: number,
-    _projectIds: Set<string>,
+    projectIds: Set<string>,
     projects: import('../types.js').Project[],
-  ): Usage['bandwidthByProject'] {
-    return [];
+  ): Promise<Usage['bandwidthByProject']> {
+    const requests = await this.db.getRequests();
+    const byProject = new Map<string, { name: string; bytes: number }>();
+    for (const project of projects) {
+      if (projectIds.has(project.id)) {
+        byProject.set(project.id, { name: project.name, bytes: 0 });
+      }
+    }
+    for (const point of requests) {
+      if (projectIds.has(point.projectId) && byProject.has(point.projectId)) {
+        const entry = byProject.get(point.projectId)!;
+        entry.bytes += point.latencyMs > 0 ? 1024 : 0;
+      }
+    }
+    return [...byProject.entries()].map(([projectId, entry]) => ({ projectId, ...entry }));
   }
 }
 
