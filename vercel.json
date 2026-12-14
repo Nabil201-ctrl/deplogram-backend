@@ -1,5 +1,5 @@
 {
-  "buildCommand": "npx tsc -p tsconfig.json",
+  "buildCommand": "npm run build",
   "devCommand": "npm run start:dev",
   "installCommand": "npm install",
   "builds": [

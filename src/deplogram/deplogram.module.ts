@@ -22,6 +22,8 @@ import { WorkspaceController } from './workspace/workspace.controller.js';
 import { CodePadController } from './codepad/codepad.controller.js';
 import { CodePadService } from './codepad/codepad.service.js';
 import { RunsController } from './codepad/codepad.controller.js';
+import { TerminalController } from './codepad/terminal.controller.js';
+import { TerminalService } from './codepad/terminal.service.js';
 import { StorageController } from './storage/storage.controller.js';
 import { StorageService } from './storage/storage.service.js';
 import { WebhooksController } from './webhooks/webhooks.controller.js';
@@ -29,6 +31,8 @@ import { WebhooksService } from './webhooks/webhooks.service.js';
 import { ApisController } from './apis/apis.controller.js';
 import { ApisService } from './apis/apis.service.js';
 import { ApiKeysController } from './apis/apis.controller.js';
+import { NairaCloudModule } from './nairacloud/nairacloud.module.js';
+import { NairaCloudService } from './nairacloud/nairacloud.service.js';
 
 /**
  * Everything the web frontend needs under `/v1/*` — the product's API.
@@ -40,7 +44,7 @@ import { ApiKeysController } from './apis/apis.controller.js';
  */
 @Global()
 @Module({
-  imports: [ActivityModule, GitModule],
+  imports: [ActivityModule, GitModule, NairaCloudModule],
   controllers: [
     AuthController,
     AccountController,
@@ -54,6 +58,7 @@ import { ApiKeysController } from './apis/apis.controller.js';
     DeploymentController,
     CodePadController,
     RunsController,
+    TerminalController,
     StorageController,
     WebhooksController,
     ApisController,
@@ -67,10 +72,12 @@ import { ApiKeysController } from './apis/apis.controller.js';
     TrafficService,
     UsageService,
     CodePadService,
+    TerminalService,
     StorageService,
     WebhooksService,
     ApisService,
     DatabaseService,
+    NairaCloudService,
   ],
   exports: [DatabaseService],
 })

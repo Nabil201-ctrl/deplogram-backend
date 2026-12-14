@@ -15,7 +15,7 @@ import {
 import type { Request } from 'express';
 
 import { ProjectsService } from './projects.service.js';
-import type { CreateProjectInput, ProjectEnvValues, ProjectUpdate } from '../types.js';
+import type { CreateProjectInput, ProjectEnvValues, ProjectUpdate, RuntimeLogLevel, RuntimeLogLine, RuntimeLogSource } from '../types.js';
 import {
   ApiTags,
   ApiOperation,
@@ -66,6 +66,12 @@ export class ProjectsController {
   @ApiResponse({ status: 422, description: 'Repository or branch not found' })
   async create(@Req() req: Request, @Body() body: CreateProjectInput) {
     const userId = requireUser(req).id;
+    if (body.targetProvider || body.targetResourceId) {
+      body.target = {
+        provider: body.targetProvider ?? 'nairacloud',
+        resourceId: body.targetResourceId ?? '',
+      } as import('../types.js').ProjectDeploymentTarget;
+    }
     return this.projects.createProject(userId, body);
   }
 
@@ -79,6 +85,70 @@ export class ProjectsController {
   async checkNameAvailability(@Req() req: Request, @Query('name') name: string) {
     const userId = requireUser(req).id;
     return this.projects.checkNameAvailability(userId, name);
+  }
+
+  @Put(':id/custom-domains')
+  @HttpCode(200)
+  @ApiOperation({ summary: 'Set custom domains for a project' })
+  @ApiParam({ name: 'id', type: String, example: 'proj_storefront' })
+  @ApiBody({
+    schema: {
+      type: 'object',
+      properties: {
+        domains: { type: 'array', items: { type: 'string' }, example: ['example.com', 'www.example.com'] },
+      },
+      required: ['domains'],
+    },
+  })
+  @ApiResponse({ status: 200, description: 'Custom domains updated', type: ProjectDto })
+  @ApiResponse({ status: 401, description: 'No signed-in user' })
+  @ApiResponse({ status: 404, description: 'Project not found' })
+  async setCustomDomains(
+    @Req() req: Request,
+    @Param('id') id: string,
+    @Body() body: { domains: string[] },
+  ) {
+    requireUser(req);
+    console.log(`[setCustomDomains controller] id=${id}, body=${JSON.stringify(body)}, domains=${JSON.stringify(body?.domains)}`);
+    const project = await this.projects.setCustomDomains(id, body.domains ?? []);
+    if (!project) throw new NotFoundException('Project not found.');
+    return project;
+  }
+
+  @Delete(':id/custom-domains/:domain')
+  @HttpCode(200)
+  @ApiOperation({ summary: 'Remove a custom domain from a project' })
+  @ApiParam({ name: 'id', type: String, example: 'proj_storefront' })
+  @ApiParam({ name: 'domain', type: String, example: 'example.com' })
+  @ApiResponse({ status: 200, description: 'Custom domain removed', type: ProjectDto })
+  @ApiResponse({ status: 401, description: 'No signed-in user' })
+  @ApiResponse({ status: 404, description: 'Project not found' })
+  async removeCustomDomain(
+    @Req() req: Request,
+    @Param('id') id: string,
+    @Param('domain') domain: string,
+  ) {
+    requireUser(req);
+    const project = await this.projects.removeCustomDomain(id, domain);
+    if (!project) throw new NotFoundException('Project not found.');
+    return project;
+  }
+
+  @Post(':id/custom-domains/verify')
+  @HttpCode(200)
+  @ApiOperation({ summary: 'Verify DNS records for all custom domains on a project' })
+  @ApiParam({ name: 'id', type: String, example: 'proj_storefront' })
+  @ApiResponse({ status: 200, description: 'Domains verified', type: ProjectDto })
+  @ApiResponse({ status: 401, description: 'No signed-in user' })
+  @ApiResponse({ status: 404, description: 'Project not found' })
+  async verifyCustomDomains(
+    @Req() req: Request,
+    @Param('id') id: string,
+  ) {
+    requireUser(req);
+    const project = await this.projects.verifyCustomDomains(id);
+    if (!project) throw new NotFoundException('Project not found.');
+    return project;
   }
 
   @Get(':id')
@@ -164,6 +234,47 @@ export class ProjectsController {
     const project = await this.projects.getProject(id);
     if (!project) throw new NotFoundException('That project does not exist.');
     return this.projects.getRuntimeLogs(id, Number(after ?? 0));
+  }
+
+  @Post(':id/logs')
+  @HttpCode(204)
+  @ApiOperation({ summary: 'Ingest runtime log lines for a live deployment' })
+  @ApiParam({ name: 'id', type: String, example: 'proj_storefront' })
+  @ApiBody({
+    schema: {
+      type: 'object',
+      properties: {
+        entries: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              level: { type: 'string', enum: ['info', 'warn', 'error'] },
+              source: { type: 'string', enum: ['request', 'app'] },
+              text: { type: 'string' },
+            },
+          },
+        },
+      },
+    },
+  })
+  @ApiResponse({ status: 204, description: 'Log lines ingested' })
+  @ApiResponse({ status: 401, description: 'No signed-in user' })
+  @ApiResponse({ status: 404, description: 'Project not found' })
+  async ingestRuntimeLogs(
+    @Req() req: Request,
+    @Param('id') id: string,
+    @Body() body: { entries: Array<{ level: string; source: string; text: string }> },
+  ): Promise<void> {
+    requireUser(req);
+    const project = await this.projects.getProject(id);
+    if (!project) throw new NotFoundException('That project does not exist.');
+    const deployment = await this.projects.getLatestDeployment(id);
+    if (!deployment) throw new NotFoundException('That project has no deployment.');
+    const entries: [RuntimeLogLevel, RuntimeLogSource, string][] = body.entries.map(
+      (e) => [e.level as RuntimeLogLevel, e.source as RuntimeLogSource, e.text],
+    );
+    await this.projects.appendRuntimeLog(deployment.id, entries);
   }
 
   @Get(':id/metrics')

@@ -15,6 +15,8 @@ export class CodePadService {
   }
 
   async getPad(userId: string, id: string): Promise<CodePad> {
+    const pads = await this.store.listPads(userId);
+    if (!pads.some((p) => p.id === id)) throw new NotFoundException('That pad does not exist.');
     const pad = await this.store.getPad(id);
     if (!pad) throw new NotFoundException('That pad does not exist.');
     return pad;
@@ -87,6 +89,7 @@ export class CodePadService {
     done: boolean;
     exitCode: number | null;
   }> {
+    if (!(await this.store.ownsRun(userId, runId))) throw new NotFoundException('That run does not exist.');
     const logs = await this.store.getRunLogs(runId, after);
     if (!logs) throw new NotFoundException('That run does not exist.');
     return logs;

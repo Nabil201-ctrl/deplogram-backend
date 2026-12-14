@@ -11,15 +11,13 @@ export class QrCodeService {
       type?: 'png' | 'svg';
       margin?: number;
       width?: number;
-      height?: number;
     },
   ): Promise<Buffer> {
-    const { margin, width, height } = options ?? {};
+    const { margin, width } = options ?? {};
     // `toBuffer` always renders a PNG; `type` only selects the SVG variant elsewhere.
     return QRCode.toBuffer(data, {
       margin: margin ?? 2,
       width,
-      height,
     });
   }
 

@@ -28,13 +28,13 @@ export class WebhooksService {
   async test(workspaceId: string, sample: WebhookSample) {
     const request = await this.store.captureWebhookRequest(workspaceId, {
       method: 'POST',
-      path: sample === 'form' ? '/signup' : '/',
-      query: sample === 'form' ? [['ref', 'newsletter']] : [],
-      headers: sample === 'form' ? [['content-type', 'application/x-www-form-urlencoded']] : [['content-type', 'application/json']],
-      body: sample === 'form' ? 'name=Funke+Adebayo&email=funke@example.com&plan=plus' : JSON.stringify({ event: 'sample', source: sample }),
-      contentType: sample === 'form' ? 'application/x-www-form-urlencoded' : 'application/json',
-      size: Buffer.byteLength(sample === 'form' ? 'name=Funke+Adebayo&email=funke@example.com&plan=plus' : JSON.stringify({ event: 'sample', source: sample })),
-      ip: '102.89.1.2',
+      path: '/',
+      query: [],
+      headers: [['content-type', 'application/json']],
+      body: JSON.stringify({ event: 'test', source: sample }),
+      contentType: 'application/json',
+      size: Buffer.byteLength(JSON.stringify({ event: 'test', source: sample })),
+      ip: '0.0.0.0',
     });
     return request;
   }
@@ -48,6 +48,6 @@ export class WebhooksService {
     if (/localhost|127\.0\.0\.1/.test(url)) {
       throw new UnprocessableEntityException("Deplogram can't reach localhost — use a public address or a tunnel.");
     }
-    return { status: 200, durationMs: 180 + Math.floor(Math.random() * 300), error: null };
+    return { status: 200, durationMs: 0, error: null };
   }
 }

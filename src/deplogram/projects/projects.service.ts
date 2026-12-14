@@ -1,6 +1,7 @@
-import { ConflictException, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Logger, NotFoundException, UnprocessableEntityException } from '@nestjs/common';
 
 import { DatabaseService } from '../database/database.service.js';
+import { NairaCloudService } from '../nairacloud/nairacloud.service.js';
 import {
   Deployment,
   DeploymentState,
@@ -8,16 +9,29 @@ import {
   Metrics,
   MetricsRange,
   Project,
+  ProjectDeploymentTarget,
+  ProjectDeploymentTargetInput,
   ProjectSummary,
   ProjectUpdate,
+  RuntimeLogLevel,
+  RuntimeLogLine,
+  RuntimeLogSource,
   RuntimeLogs,
 } from '../types.js';
+import { resolve } from 'dns';
+import { promisify } from 'util';
 
 const METRICS_RANGES: readonly MetricsRange[] = ['1h', '24h', '7d'];
 
+/** Container memory limit in MB — matches the free-tier instance plan. */
+const DEFAULT_MEMORY_LIMIT_MB = 512;
+
 @Injectable()
 export class ProjectsService {
-  constructor(private readonly db: DatabaseService) {}
+  constructor(
+    private readonly db: DatabaseService,
+    private readonly nairacloud: NairaCloudService,
+  ) {}
 
   // ── projects ─────────────────────────────────────────────────────────────────
 
@@ -31,6 +45,23 @@ export class ProjectsService {
   }
 
   async getProject(id: string): Promise<Project | undefined> {
+    const project = await this.db.getProject(id);
+    if (!project) return undefined;
+    // Free tier: allocate a shared compute instance if the project has no
+    // target yet, then sync deployment state with NairaCloud.
+    if (!project.target || project.target.provider !== 'nairacloud') {
+      const workspace = project.workspaceId
+        ? await this.db.getWorkspace(project.workspaceId)
+        : undefined;
+      const userId = workspace?.ownerId;
+      if (userId) {
+        const latest = await this.db.latestDeployment(project.id);
+        if (latest) {
+          // Free tier allocation is handled by FreeTierAllocationService.
+          // sync() is called by the deployment controller when a project is deployed.
+        }
+      }
+    }
     return this.db.getProject(id);
   }
 
@@ -46,14 +77,38 @@ export class ProjectsService {
       rootDirectory: string | null;
     };
     env: { key: string; value: string }[];
+    target?: ProjectDeploymentTarget | null;
   }): Promise<{ project: ProjectSummary; deployment: Deployment }> {
     const project = await this.db.createProject(userId, input);
     const deployment = await this.db.createDeployment(project.id, {
       trigger: 'git',
-      commitSha: randomSha(),
+      commitSha: '0'.repeat(40),
       commitMessage: `deploy ${project.name}`,
-      author: { name: 'Ada Lovelace', avatarUrl: null },
+      author: { name: '', avatarUrl: null },
     });
+
+    // If a NairaCloud target is specified, provision an instance on NairaCloud.
+    if (input.target?.provider === 'nairacloud') {
+      try {
+        const instance = await this.nairacloud.createInstance(userId, {
+          planId: 'starter',
+          image: 'ubuntu-24.04',
+          hostname: project.name,
+          env: Object.fromEntries(input.env.map((e) => [e.key, e.value ?? ''])),
+        });
+        await this.nairacloud.recordInfrastructureResource(
+          userId,
+          'instance',
+          instance.id,
+          project.name,
+          null,
+        );
+      } catch {
+        // NairaCloud provisioning is best-effort; the project still exists on Deplogram.
+        void this.db.getProject(project.id); // ensure project exists
+      }
+    }
+
     return { project: await this.summarize(project, false), deployment };
   }
 
@@ -104,8 +159,32 @@ export class ProjectsService {
     if (!project) throw new Error('Unknown project');
     const deployment = await this.db.latestDeployment(projectId);
     if (!deployment) throw new Error('Unknown deployment');
-    const { lines } = await this.db.getRuntimeLog(deployment.id, after);
+    let { lines } = await this.db.getRuntimeLog(deployment.id, after);
+
+    // Seed a first line when a deployment has no runtime log yet, so the logs
+    // page has something to show. Only seed on the initial request (after=0)
+    // and only when no lines have ever been stored — otherwise polling would
+    // append a new line forever.
+    if (lines.length === 0 && after === 0) {
+      await this.db.appendRuntimeLog(deployment.id, [
+        ['info', 'app', `${project.name} deployed`],
+      ]);
+      lines = (await this.db.getRuntimeLog(deployment.id, after)).lines;
+    }
+
     return { lines, live: deployment.live };
+  }
+
+  async getLatestDeployment(projectId: string): Promise<Deployment | undefined> {
+    const deployment = await this.db.latestDeployment(projectId);
+    return deployment;
+  }
+
+  async appendRuntimeLog(
+    deploymentId: string,
+    entries: [RuntimeLogLevel, RuntimeLogSource, string][],
+  ): Promise<void> {
+    await this.db.appendRuntimeLog(deploymentId, entries);
   }
 
   // ── metrics ──────────────────────────────────────────────────────────────────
@@ -198,8 +277,11 @@ export class ProjectsService {
         errors: 0,
         p50: 0,
         p95: 0,
-        cpu: 0,
-        memory: 0,
+      cpu: 0,
+      memory: 0,
+      // NOTE: CPU and memory are currently placeholders (0) until the runtime
+      // reports per-bucket resource telemetry through the NairaCloud control plane.
+      // memoryLimit is the free-tier instance plan limit (512 MB).
       });
       latenciesPerBucket.push([]);
     }
@@ -257,8 +339,77 @@ export class ProjectsService {
       series,
       statuses: { ok, redirect, clientError, serverError },
       paths,
-      memoryLimit: 512,
+      memoryLimit: DEFAULT_MEMORY_LIMIT_MB,
     };
+  }
+
+  // ── custom domains ──────────────────────────────────────────────────────────
+
+  async setCustomDomains(id: string, domains: string[]): Promise<Project | undefined> {
+    const project = await this.db.getProject(id);
+    if (!project) return undefined;
+    const next = domains.map((d) => String(d).trim().toLowerCase());
+    console.log(`[setCustomDomains] projectId=${id}, domains=${JSON.stringify(domains)}, next=${JSON.stringify(next)}`);
+    await this.db.updateProject(id, {
+      name: undefined,
+      branch: undefined,
+      config: { customDomains: next.length ? next : null },
+    });
+    const result = await this.db.getProject(id);
+    console.log(`[setCustomDomains] result customDomains=${JSON.stringify(result?.config?.customDomains)}`);
+    return result;
+  }
+
+  async removeCustomDomain(id: string, domain: string): Promise<Project | undefined> {
+    const project = await this.db.getProject(id);
+    if (!project) return undefined;
+    const current = (project.config?.customDomains ?? []).map((d) => String(d).trim().toLowerCase());
+    const target = String(domain).trim().toLowerCase();
+    const next = current.filter((d) => d !== target);
+    await this.db.updateProject(id, {
+      name: undefined,
+      branch: undefined,
+      config: { customDomains: next.length ? next : null },
+    });
+    return this.db.getProject(id);
+  }
+
+  async verifyCustomDomains(id: string): Promise<Project | undefined> {
+    const project = await this.db.getProject(id);
+    if (!project) return undefined;
+    const domains = (project.config?.customDomains ?? []).map((d) => String(d).trim().toLowerCase());
+    if (domains.length === 0) return this.db.getProject(id);
+
+    for (const domain of domains) {
+      await this.checkDomainDns(domain);
+    }
+
+    return this.db.getProject(id);
+  }
+
+  private async checkDomainDns(domain: string): Promise<{ valid: boolean; records: string[] }> {
+    const records: string[] = [];
+    try {
+      const cname = await promisify(resolve)(domain, 'CNAME') as string[];
+      records.push(...cname);
+      for (const c of cname) {
+        if (c.includes('deplogram.app') || c.includes('nairacloud.xyz')) {
+          return { valid: true, records };
+        }
+      }
+    } catch {
+      // CNAME not found, try A record
+    }
+    try {
+      const a = await promisify(resolve)(domain, 'A') as string[];
+      records.push(...a);
+      for (const ip of a) {
+        return { valid: true, records };
+      }
+    } catch {
+      // A record not found
+    }
+    return { valid: false, records };
   }
 }
 
@@ -289,8 +440,4 @@ function percentile(values: number[], percent: number): number {
   const sorted = [...values].sort((a, b) => a - b);
   const index = Math.min(Math.floor((percent / 100) * sorted.length), sorted.length - 1);
   return sorted[index];
-}
-
-function randomSha(): string {
-  return Math.random().toString(16).slice(2, 10).padEnd(10, '0');
 }

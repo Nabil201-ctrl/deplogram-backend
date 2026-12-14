@@ -7,14 +7,13 @@ export class QrCodeService {
 
   async generate(
     data: string,
-    options?: { type?: 'png' | 'svg'; margin?: number; width?: number; height?: number },
+    options?: { type?: 'png' | 'svg'; margin?: number; width?: number },
   ): Promise<Buffer> {
-    const { margin, width, height } = options ?? {};
+    const { margin, width } = options ?? {};
     // `toBuffer` always renders a PNG — `type` only selects the SVG variant elsewhere.
     return QRCode.toBuffer(data, {
       margin: margin ?? 2,
       width,
-      height,
     });
   }
 

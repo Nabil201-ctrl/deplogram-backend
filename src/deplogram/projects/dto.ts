@@ -74,6 +74,16 @@ export class CreateProjectDto {
 
   @ApiProperty({ type: [EnvVarValueDto], example: [{ key: 'SECRET', value: 'value' }] })
   env: { key: string; value: string }[];
+
+  @ApiPropertyOptional({ enum: ['nairacloud', 'ssh'], example: 'nairacloud' })
+  @IsOptional()
+  @IsString()
+  targetProvider?: 'nairacloud' | 'ssh' | null;
+
+  @ApiPropertyOptional({ example: 'instance_abc123' })
+  @IsOptional()
+  @IsString()
+  targetResourceId?: string | null;
 }
 
 export class ProjectUpdateDto {

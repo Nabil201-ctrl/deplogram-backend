@@ -1,8 +1,8 @@
 /**
- * Shared domain types for the Deplogram API (`/v1/*`).
- *
- * They mirror the contracts the web frontend expects (see
- * `deplogram-web/src/features/**`); the HTTP layer maps these onto JSON.
+ * Shared domain types for the Deplogram platform API (`/v1/*`).
+ *  *
+ *  * They mirror the contracts consumed by the Deplogram web frontend and are
+ *  * deliberately independent of legacy NairaCloud customer-authentication types.
  */
 
 // ── Deployment lifecycle ────────────────────────────────────────────────────────
@@ -84,6 +84,7 @@ export interface Workspace {
   name: string;
   kind: 'personal' | 'team';
   plan: Plan;
+  ownerId: string;
 }
 
 export interface Viewer {
@@ -109,10 +110,13 @@ export interface AccountSettings {
 
 export interface ProjectConfig {
   runtimeVersion: string;
+  installCommand?: string | null;
   buildCommand: string | null;
+  outputDirectory?: string | null;
   startCommand: string | null;
   port: number | null;
   rootDirectory: string | null;
+  customDomains?: string[] | null;
 }
 
 export interface ProjectEnvVar {
@@ -131,6 +135,16 @@ export interface ProjectDeploymentRef {
 }
 
 /** What `GET /v1/projects` returns per project. */
+export type ProjectDeploymentTarget =
+  | { provider: 'nairacloud'; resourceId: string; label?: string }
+  | { provider: 'ssh'; resourceId: string; label?: string };
+
+export interface ProjectDeploymentTargetInput {
+  provider: 'nairacloud' | 'ssh';
+  resourceId: string;
+  label?: string;
+}
+
 export interface ProjectSummary {
   id: string;
   name: string;
@@ -141,6 +155,8 @@ export interface ProjectSummary {
   /** "owner/name" of the connected repository. */
   repository: string;
   branch: string;
+  /** Selected compute destination. Null means no deployment target is configured. */
+  target?: ProjectDeploymentTarget | null;
   updatedAt: string;
   latest: ProjectDeploymentRef | null;
   /** States of the most recent deployments, newest first (up to 10). */
@@ -154,6 +170,7 @@ export interface Project extends ProjectSummary {
   envCount: number;
   config: DeploymentConfigSnapshot;
   env: ProjectEnvVar[];
+  target?: ProjectDeploymentTarget | null;
   /** Workspace the project belongs to (populated internally). */
   workspaceId?: string;
 }
@@ -175,6 +192,9 @@ export interface CreateProjectInput {
     rootDirectory: string | null;
   };
   env: { key: string; value: string }[];
+  target?: ProjectDeploymentTargetInput | null;
+  targetProvider?: 'nairacloud' | 'ssh' | null;
+  targetResourceId?: string | null;
 }
 
 /** What can be changed on a project through `PATCH /v1/projects/:id`. */
@@ -182,10 +202,13 @@ export interface ProjectUpdate {
   name?: string;
   branch?: string;
   config?: {
+    installCommand?: string | null;
     buildCommand?: string | null;
+    outputDirectory?: string | null;
     startCommand?: string | null;
     port?: number | null;
     rootDirectory?: string | null;
+    customDomains?: string[] | null;
   };
 }
 
@@ -207,11 +230,14 @@ export interface DeploymentCommit {
 
 export interface DeploymentConfigSnapshot {
   runtimeVersion: string;
+  installCommand?: string | null;
   buildCommand: string | null;
+  outputDirectory?: string | null;
   startCommand: string | null;
   /** null for static sites (served from storage, no container). */
   port: number | null;
   rootDirectory: string | null;
+  customDomains?: string[] | null;
 }
 
 export interface Deployment {
@@ -229,6 +255,8 @@ export interface Deployment {
   durationSeconds: number | null;
   url: string | null;
   config: DeploymentConfigSnapshot;
+  /** The release id assigned by the infrastructure provider, when deployed. */
+  providerReleaseId?: string | null;
   /** The deployment that was live before this one — what a rollback rolls forward to. */
   previousLiveId: string | null;
 }
@@ -317,6 +345,9 @@ export interface GitConnection {
   provider: 'github';
   connected: boolean;
   account: string | null;
+  /** GitHub OAuth token. Only populated internally; never returned to the browser. */
+  accessToken?: string | null;
+  lastSyncedAt?: string | null;
 }
 
 export interface GitRepository {
@@ -328,6 +359,8 @@ export interface GitRepository {
   updatedAt: string;
   /** Already imported as a project — importing again creates a second project. */
   projectId: string | null;
+  /** Subdirectory the project builds from, when set. */
+  rootDirectory?: string | null;
 }
 
 export interface GitBranch {

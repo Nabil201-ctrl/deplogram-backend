@@ -1,14 +1,12 @@
 /**
  * Persistence abstraction for the Deplogram backend.
- *
- * The default engine (`InMemoryDatabase`) keeps everything in Maps and is used
- * when no `DATABASE_URL` is provided. When `DATABASE_URL` is set (Postgres,
- * Supabase, Neon, …), `PostgresDatabase` takes over so data and sessions survive
- * deploys and cold starts.
- *
- * Every method is scoped to an authenticated user / workspace — there is no
- * shared singleton current user. The HTTP layer resolves the requesting user
- * from the session cookie on every request and passes it down.
+ *  *
+ *  * MongoDB is the only persistence engine. Data and sessions survive deploys
+ *  * and serverless cold starts.
+ *  *
+ *  * Every method is scoped to an authenticated user / workspace — there is no
+ *  * shared singleton current user. The HTTP layer resolves the requesting user
+ *  * from the session cookie on every request and passes it down.
  */
 import type {
   AccountPreferences,
@@ -34,6 +32,7 @@ import type {
   GitRepository,
   NewApiKey,
   Project,
+  ProjectDeploymentTarget,
   ProjectEnvVar,
   ProjectSummary,
   RuntimeLogLevel,
@@ -63,6 +62,7 @@ export interface CodePadFile {
 
 export interface CodePad {
   id: string;
+  userId: string;
   name: string;
   runtime: string;
   entry: string;
@@ -79,6 +79,58 @@ export interface CodePadSummary {
   paths: string[];
   updatedAt: string;
   projectId: string | null;
+}
+
+export interface InfrastructureTenantMapping {
+  legacyUserId: string;
+  legacyOrganizationId: string | null;
+  deplogramUserId: string;
+  workspaceId: string;
+  mappedAt: string;
+}
+
+export interface InfrastructureOrganizationMapping {
+  legacyOrganizationId: string;
+  workspaceId: string;
+  mappedAt: string;
+}
+
+export interface InfrastructureSshKey {
+  id: string;
+  workspaceId: string;
+  name: string;
+  publicKey: string;
+  fingerprint: string;
+  createdAt: string;
+}
+
+export type InfrastructureResourceKind = 'instance' | 'cluster' | 'node';
+export type InfrastructureResourceStatus = 'provisioning' | 'running' | 'stopped' | 'failed' | 'deleting' | 'unknown';
+
+/** Canonical workspace-owned inventory record for migrated or managed compute. */
+export interface InfrastructureResource {
+  id: string;
+  workspaceId: string;
+  kind: InfrastructureResourceKind;
+  name: string;
+  status: InfrastructureResourceStatus;
+  provider: string;
+  region: string | null;
+  legacyResourceId: string | null;
+  cpu: number | null;
+  memoryMb: number | null;
+  diskGb: number | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EncryptedProviderConnection {
+  userId: string;
+  ciphertext: string;
+  iv: string;
+  authTag: string;
+  keyHint: string;
+  updatedAt: string;
 }
 
 export interface SessionInfo {
@@ -192,6 +244,7 @@ export abstract class Database {
     password: string;
   }): Promise<AuthResult>;
   abstract signIn(email: string, password: string): Promise<Viewer>;
+  abstract findOrCreateOAuthUser(email: string, name: string, image: string | null): Promise<Viewer>;
   abstract changePassword(userId: string, current: string, next: string): Promise<void>;
   abstract deleteAccount(userId: string): Promise<void>;
 
@@ -245,6 +298,7 @@ export abstract class Database {
         rootDirectory: string | null;
       };
       env: { key: string; value: string }[];
+      target?: ProjectDeploymentTarget | null;
     },
     id?: string,
   ): Promise<Project>;
@@ -260,7 +314,9 @@ export abstract class Database {
         startCommand?: string | null;
         port?: number | null;
         rootDirectory?: string | null;
+        customDomains?: string[] | null;
       };
+      target?: ProjectDeploymentTarget | null;
     },
   ): Promise<Project | undefined>;
   abstract deleteProject(id: string): Promise<void>;
@@ -390,6 +446,8 @@ export abstract class Database {
     id: string,
   ): Promise<DeployPadResult | undefined>;
 
+  abstract ownsRun(userId: string, runId: string): Promise<boolean>;
+
   // ── storage ──────────────────────────────────────────────────────────────────
 
   abstract getStorageList(
@@ -423,6 +481,11 @@ export abstract class Database {
     path: string,
     expiresIn: '1h' | '1d' | '7d',
   ): Promise<{ url: string; expiresAt: string } | undefined>;
+  abstract downloadStorage(
+    path: string,
+  ): Promise<{ bytes: Buffer | null; contentType: string | null; name: string | null } | undefined>;
+
+  abstract getStorageUsage(workspaceId: string): Promise<number>;
 
   // ── webhooks ─────────────────────────────────────────────────────────────────
 
@@ -435,6 +498,30 @@ export abstract class Database {
     request: Omit<WebhookRequest, 'id' | 'receivedAt'>,
   ): Promise<WebhookRequest>;
   abstract getWebhookRequest(id: string): Promise<WebhookRequest | undefined>;
+
+  // ── linked infrastructure providers ──────────────────────────────────────────
+  /** Immutable mapping used during the legacy infrastructure migration. */
+  abstract createInfrastructureSshKey(input: Omit<InfrastructureSshKey, 'id' | 'createdAt'>): Promise<InfrastructureSshKey>;
+  abstract listInfrastructureSshKeys(workspaceId: string): Promise<InfrastructureSshKey[]>;
+  abstract deleteInfrastructureSshKey(workspaceId: string, id: string): Promise<boolean>;
+  abstract createInfrastructureResource(input: Omit<InfrastructureResource, 'id' | 'createdAt' | 'updatedAt'>): Promise<InfrastructureResource>;
+  abstract listInfrastructureResources(workspaceId: string, kind?: InfrastructureResourceKind): Promise<InfrastructureResource[]>;
+  abstract getInfrastructureResource(workspaceId: string, id: string): Promise<InfrastructureResource | undefined>;
+  abstract deleteInfrastructureResource(workspaceId: string, id: string): Promise<boolean>;
+  abstract updateInfrastructureResourceStatus(
+    workspaceId: string,
+    id: string,
+    status: InfrastructureResourceStatus,
+  ): Promise<InfrastructureResource | undefined>;
+  abstract createInfrastructureTenantMapping(mapping: InfrastructureTenantMapping): Promise<void>;
+  abstract getInfrastructureTenantMapping(legacyUserId: string): Promise<InfrastructureTenantMapping | undefined>;
+  abstract getInfrastructureTenantMappingByLegacyOrganizationId(legacyOrganizationId: string): Promise<InfrastructureTenantMapping | undefined>;
+  abstract createInfrastructureOrganizationMapping(mapping: InfrastructureOrganizationMapping): Promise<void>;
+  abstract getInfrastructureOrganizationMapping(legacyOrganizationId: string): Promise<InfrastructureOrganizationMapping | undefined>;
+  abstract getInfrastructureOrganizationMappingByWorkspaceId(workspaceId: string): Promise<InfrastructureOrganizationMapping | undefined>;
+  abstract saveNairaCloudConnection(connection: EncryptedProviderConnection): Promise<void>;
+  abstract getNairaCloudConnection(userId: string): Promise<EncryptedProviderConnection | undefined>;
+  abstract deleteNairaCloudConnection(userId: string): Promise<void>;
 
   // ── APIs ─────────────────────────────────────────────────────────────────────
 

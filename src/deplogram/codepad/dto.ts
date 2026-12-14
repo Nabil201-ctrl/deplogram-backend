@@ -128,3 +128,49 @@ export class StartRunDto {
   @IsString()
   id: string;
 }
+
+export class StartTerminalDto {
+  @ApiProperty({ example: 'term_abc123' })
+  @IsString()
+  id: string;
+}
+
+export class SendInputDto {
+  @ApiProperty({ example: 'ls -la\n' })
+  @IsString()
+  input: string;
+}
+
+export class TerminalLogLineDto {
+  @ApiProperty({ example: 1 })
+  @IsNumber()
+  n: number;
+
+  @ApiProperty({ example: '2026-10-20T03:11:53.675Z' })
+  @IsString()
+  at: string;
+
+  @ApiProperty({ example: 'info', enum: ['info', 'warn', 'error'] })
+  @IsString()
+  level: 'info' | 'warn' | 'error';
+
+  @ApiProperty({ example: 'app', enum: ['request', 'app'] })
+  @IsString()
+  source: 'request' | 'app';
+
+  @ApiProperty({ example: '$ ls -la\n' })
+  @IsString()
+  text: string;
+}
+
+export class TerminalLogsDto {
+  @ApiProperty({ type: [TerminalLogLineDto] })
+  lines: TerminalLogLineDto[];
+
+  @ApiProperty({ example: false })
+  done: boolean;
+
+  @ApiPropertyOptional({ example: null })
+  @IsOptional()
+  exitCode: number | null;
+}

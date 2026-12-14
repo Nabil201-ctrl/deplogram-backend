@@ -8,7 +8,7 @@
  */
 import { Injectable } from '@nestjs/common';
 import * as bcrypt from 'bcryptjs';
-import { sign, verify, type JwtPayload } from 'jsonwebtoken';
+import jwt, { type JwtPayload } from 'jsonwebtoken';
 
 import type { Database, AuthResult, SessionInfo } from './database.js';
 import type { CodePad, CodePadFile, CodePadSummary } from './database.js';
@@ -72,7 +72,7 @@ function jwtSecret(): string {
 }
 
 function signSessionToken(userId: string, jti: string): string {
-  return sign({ sub: userId, jti }, jwtSecret(), {
+  return jwt.sign({ sub: userId, jti }, jwtSecret(), {
     expiresIn: SESSION_MAX_AGE_SECONDS,
     issuer: 'deplogram',
   });
@@ -80,7 +80,7 @@ function signSessionToken(userId: string, jti: string): string {
 
 function decodeSessionToken(token: string): { userId: string; jti: string } | null {
   try {
-    const payload = verify(token, jwtSecret(), { issuer: 'deplogram' }) as JwtPayload & {
+    const payload = jwt.verify(token, jwtSecret(), { issuer: 'deplogram' }) as JwtPayload & {
       sub: string;
       jti: string;
     };
@@ -95,7 +95,7 @@ interface UserRow {
   email: string;
   name: string;
   image: string | null;
-  passwordHash: string;
+  passwordHash: string | null;
   createdAt: string;
 }
 
@@ -126,7 +126,9 @@ const MAX_REQUEST_LOG = 5000;
 const MAX_ACTIVITY_LOG = 500;
 
 interface ProjectConfigInput {
+  installCommand?: string | null;
   buildCommand: string | null;
+  outputDirectory?: string | null;
   startCommand: string | null;
   port: number | null;
   rootDirectory: string | null;
@@ -141,7 +143,12 @@ export class InMemoryDatabase implements Database {
   /** workspaceId -> owning userId */
   readonly workspaceOwner = new Map<string, string>();
   /** userId -> GitHub OAuth connection */
-  readonly gitConnections = new Map<string, { connected: boolean; account: string | null }>();
+  readonly gitConnections = new Map<string, { connected: boolean; account: string | null; accessToken: string | null; lastSyncedAt: string | null }>();
+  readonly infrastructureTenantMappings = new Map<string, import('./database.js').InfrastructureTenantMapping>();
+  readonly infrastructureOrganizationMappings = new Map<string, import('./database.js').InfrastructureOrganizationMapping>();
+  readonly infrastructureSshKeys = new Map<string, import('./database.js').InfrastructureSshKey>();
+  readonly infrastructureResources = new Map<string, import('./database.js').InfrastructureResource>();
+  readonly nairaCloudConnections = new Map<string, import('./database.js').EncryptedProviderConnection>();
   readonly projects = new Map<string, ProjectExt>();
   /** projectId -> workspaceId */
   readonly projectWorkspace = new Map<string, string>();
@@ -163,7 +170,7 @@ export class InMemoryDatabase implements Database {
   readonly pads = new Map<string, CodePad>();
   private readonly runs = new Map<
     string,
-    { startedAt: number; script: { text: string; stream?: 'stdout' | 'stderr'; delay: number }[]; exitCode: number }
+    { startedAt: number; script: { text: string; stream?: 'stdout' | 'stderr'; delay: number }[]; exitCode: number; padId: string }
   >();
 
   private readonly buildLog = new Map<string, BuildLogLine[]>();
@@ -220,7 +227,8 @@ export class InMemoryDatabase implements Database {
     return bcrypt.hash(password, BCRYPT_ROUNDS);
   }
 
-  async verifyPassword(password: string, hash: string): Promise<boolean> {
+  async verifyPassword(password: string, hash: string | null): Promise<boolean> {
+    if (!hash) return false;
     return bcrypt.compare(password, hash);
   }
 
@@ -249,6 +257,23 @@ export class InMemoryDatabase implements Database {
       throw new Error('Invalid email or password');
     }
     return this.toViewer(userRow);
+  }
+
+  async findOrCreateOAuthUser(email: string, name: string, image: string | null): Promise<Viewer> {
+    const normalized = email.toLowerCase();
+    const existing = await this.findUserRowByEmail(normalized);
+    if (existing) return this.toViewer(existing);
+    const user: UserRow = {
+      id: newId('user'),
+      email: normalized,
+      name: name.trim(),
+      image,
+      passwordHash: null,
+      createdAt: isoNow(),
+    };
+    this.users.set(user.id, user);
+    await this.ensurePersonalWorkspace(user.id);
+    return this.toViewer(user);
   }
 
   private findUserRowByEmail(email: string): Promise<UserRow | undefined> {
@@ -286,7 +311,7 @@ export class InMemoryDatabase implements Database {
 
   async changePassword(userId: string, current: string, next: string): Promise<void> {
     const user = this.users.get(userId);
-    if (!user || !(await bcrypt.compare(current, user.passwordHash))) {
+    if (!user || !(await this.verifyPassword(current, user.passwordHash))) {
       throw new Error('Current password is incorrect');
     }
     user.passwordHash = await this.hashPassword(next);
@@ -295,6 +320,7 @@ export class InMemoryDatabase implements Database {
 
   async deleteAccount(userId: string): Promise<void> {
     this.users.delete(userId);
+    this.nairaCloudConnections.delete(userId);
     const workspaceId = this.workspaceOfUser.get(userId);
     this.workspaceOfUser.delete(userId);
     if (workspaceId) {
@@ -378,7 +404,7 @@ export class InMemoryDatabase implements Database {
     ).join('');
     return {
       secret,
-      otpauthUrl: `otpauth://totp/Deplogram:${encodeURIComponent(userId)}?secret=${secret}`,
+      otpauthUrl: `otpauth://totp/NairaCloud:${encodeURIComponent(userId)}?secret=${secret}`,
     };
   }
 
@@ -509,6 +535,7 @@ export class InMemoryDatabase implements Database {
       name: 'Personal',
       kind: 'personal',
       plan: 'free',
+      ownerId: userId,
     };
     this.workspaces.set(workspace.id, workspace);
     this.workspaceOfUser.set(userId, workspace.id);
@@ -555,6 +582,7 @@ export class InMemoryDatabase implements Database {
       runtime: string;
       config: ProjectConfigInput;
       env: { key: string; value: string }[];
+      target?: import('../types.js').ProjectDeploymentTarget | null;
     },
     id?: string,
   ): Promise<Project> {
@@ -576,12 +604,15 @@ export class InMemoryDatabase implements Database {
       envCount: 0,
       config: {
         runtimeVersion: this.defaultRuntimeVersion(input.runtime),
+        installCommand: input.config.installCommand ?? null,
         buildCommand: input.config.buildCommand,
+        outputDirectory: input.config.outputDirectory ?? null,
         startCommand: input.config.startCommand,
         port: input.config.port,
         rootDirectory: input.config.rootDirectory,
       },
       env: this.applyEnv(input.env),
+      target: input.target ?? null,
       workspaceId,
     };
     this.projects.set(project.id, project);
@@ -621,11 +652,15 @@ export class InMemoryDatabase implements Database {
     update: {
       name?: string;
       branch?: string;
+      target?: { provider: 'nairacloud'; resourceId: string; label: string; tier?: 'free' | 'paid' } | null;
       config?: {
+        installCommand?: string | null;
         buildCommand?: string | null;
+        outputDirectory?: string | null;
         startCommand?: string | null;
         port?: number | null;
         rootDirectory?: string | null;
+        customDomains?: string[] | null;
       };
     },
   ): Promise<Project | undefined> {
@@ -633,15 +668,22 @@ export class InMemoryDatabase implements Database {
     if (!project) return undefined;
     if (update.name !== undefined) project.name = update.name;
     if (update.branch !== undefined) project.branch = update.branch;
+    if (update.target !== undefined) project.target = update.target;
     const config = project.config;
     if (update.config) {
+      if (update.config.installCommand !== undefined)
+        config.installCommand = update.config.installCommand;
       if (update.config.buildCommand !== undefined)
         config.buildCommand = update.config.buildCommand;
+      if (update.config.outputDirectory !== undefined)
+        config.outputDirectory = update.config.outputDirectory;
       if (update.config.startCommand !== undefined)
         config.startCommand = update.config.startCommand;
       if (update.config.port !== undefined) config.port = update.config.port;
       if (update.config.rootDirectory !== undefined)
         config.rootDirectory = update.config.rootDirectory;
+      if (update.config.customDomains !== undefined)
+        config.customDomains = update.config.customDomains;
     }
     project.updatedAt = isoNow();
     const user = await this.getUser(this.projectWorkspace.get(id)!);
@@ -772,7 +814,9 @@ export class InMemoryDatabase implements Database {
       url: null,
       config: {
         runtimeVersion: project.config.runtimeVersion,
+        installCommand: project.config.installCommand ?? null,
         buildCommand: project.config.buildCommand,
+        outputDirectory: project.config.outputDirectory ?? null,
         startCommand: project.config.startCommand,
         port: project.config.port,
         rootDirectory: project.config.rootDirectory,
@@ -835,6 +879,15 @@ export class InMemoryDatabase implements Database {
     project.updatedAt = isoNow();
   }
 
+  async unmarkLive(projectId: string, deploymentId: string): Promise<void> {
+    const deployment = this.deployments.get(deploymentId);
+    const project = this.projects.get(projectId);
+    if (deployment && deployment.projectId === projectId) deployment.live = false;
+    if (project && project.liveDeploymentId === deploymentId) {
+      project.liveDeploymentId = null;
+    }
+  }
+
   async rollbackTo(projectId: string, deploymentId: string): Promise<Deployment | undefined> {
     const deployment = this.deployments.get(deploymentId);
     const project = this.projects.get(projectId);
@@ -855,6 +908,24 @@ export class InMemoryDatabase implements Database {
       `rolled back to ${target.id}`,
     );
     return target;
+  }
+
+  async setDeploymentProviderReleaseId(deploymentId: string, releaseId: string): Promise<void> {
+    const deployment = this.deployments.get(deploymentId);
+    if (deployment) deployment.providerReleaseId = releaseId;
+  }
+
+  async setDeploymentUrl(deploymentId: string, url: string): Promise<void> {
+    const deployment = this.deployments.get(deploymentId);
+    if (deployment) deployment.url = url;
+  }
+
+  async setProjectUrl(projectId: string, url: string): Promise<void> {
+    const project = this.projects.get(projectId);
+    if (project) {
+      project.url = url;
+      project.updatedAt = isoNow();
+    }
   }
 
   async finishDeployment(deploymentId: string, state: DeploymentState): Promise<void> {
@@ -1023,6 +1094,112 @@ export class InMemoryDatabase implements Database {
 
   // ── git ──────────────────────────────────────────────────────────────────────
 
+  async saveNairaCloudConnection(connection: import('./database.js').EncryptedProviderConnection): Promise<void> {
+    this.nairaCloudConnections.set(connection.userId, { ...connection });
+  }
+
+  async getNairaCloudConnection(userId: string): Promise<import('./database.js').EncryptedProviderConnection | undefined> {
+    const connection = this.nairaCloudConnections.get(userId);
+    return connection ? { ...connection } : undefined;
+  }
+
+  async deleteNairaCloudConnection(userId: string): Promise<void> {
+    this.nairaCloudConnections.delete(userId);
+  }
+
+  async createInfrastructureSshKey(input: Omit<import('./database.js').InfrastructureSshKey, 'id' | 'createdAt'>): Promise<import('./database.js').InfrastructureSshKey> {
+    const duplicate = [...this.infrastructureSshKeys.values()].some((key) => key.workspaceId === input.workspaceId && key.fingerprint === input.fingerprint);
+    if (duplicate) throw new Error('SSH key fingerprint already exists in this workspace.');
+    const key = { ...input, id: newId('sshkey'), createdAt: new Date().toISOString() };
+    this.infrastructureSshKeys.set(key.id, key);
+    return { ...key };
+  }
+
+  async listInfrastructureSshKeys(workspaceId: string): Promise<import('./database.js').InfrastructureSshKey[]> {
+    return [...this.infrastructureSshKeys.values()].filter((key) => key.workspaceId === workspaceId).sort((a, b) => b.createdAt.localeCompare(a.createdAt)).map((key) => ({ ...key }));
+  }
+
+  async deleteInfrastructureSshKey(workspaceId: string, id: string): Promise<boolean> {
+    const key = this.infrastructureSshKeys.get(id);
+    if (!key || key.workspaceId !== workspaceId) return false;
+    return this.infrastructureSshKeys.delete(id);
+  }
+
+  async createInfrastructureResource(input: Omit<import('./database.js').InfrastructureResource, 'id' | 'createdAt' | 'updatedAt'>): Promise<import('./database.js').InfrastructureResource> {
+    if (input.legacyResourceId) {
+      const existing = [...this.infrastructureResources.values()].find((item) => item.workspaceId === input.workspaceId && item.kind === input.kind && item.legacyResourceId === input.legacyResourceId);
+      if (existing) return { ...existing };
+    }
+    const now = isoNow();
+    const resource = { ...input, id: newId('infra'), createdAt: now, updatedAt: now };
+    this.infrastructureResources.set(resource.id, resource);
+    return { ...resource };
+  }
+
+  async listInfrastructureResources(workspaceId: string, kind?: import('./database.js').InfrastructureResourceKind): Promise<import('./database.js').InfrastructureResource[]> {
+    return [...this.infrastructureResources.values()].filter((item) => item.workspaceId === workspaceId && (!kind || item.kind === kind)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)).map((item) => ({ ...item }));
+  }
+
+  async deleteInfrastructureResource(workspaceId: string, id: string): Promise<boolean> {
+    const item = this.infrastructureResources.get(id);
+    if (!item || item.workspaceId !== workspaceId) return false;
+    return this.infrastructureResources.delete(id);
+  }
+
+  async updateInfrastructureResourceStatus(workspaceId: string, id: string, status: import('./database.js').InfrastructureResourceStatus): Promise<import('./database.js').InfrastructureResource | undefined> {
+    const item = this.infrastructureResources.get(id);
+    if (!item || item.workspaceId !== workspaceId) return undefined;
+    const updated = { ...item, status, updatedAt: isoNow() };
+    this.infrastructureResources.set(id, updated);
+    return { ...updated };
+  }
+
+  async getInfrastructureResource(workspaceId: string, id: string): Promise<import('./database.js').InfrastructureResource | undefined> {
+    const item = this.infrastructureResources.get(id);
+    return item?.workspaceId === workspaceId ? { ...item } : undefined;
+  }
+
+  async createInfrastructureTenantMapping(mapping: import('./database.js').InfrastructureTenantMapping): Promise<void> {
+    const existing = this.infrastructureTenantMappings.get(mapping.legacyUserId);
+    if (existing) {
+      if (existing.legacyOrganizationId !== mapping.legacyOrganizationId ||
+          existing.deplogramUserId !== mapping.deplogramUserId || existing.workspaceId !== mapping.workspaceId) {
+        throw new Error('Legacy infrastructure identity is already mapped to a different Deplogram tenant.');
+      }
+      return;
+    }
+    this.infrastructureTenantMappings.set(mapping.legacyUserId, { ...mapping });
+  }
+
+  async getInfrastructureTenantMapping(legacyUserId: string): Promise<import('./database.js').InfrastructureTenantMapping | undefined> {
+    const mapping = this.infrastructureTenantMappings.get(legacyUserId);
+    return mapping ? { ...mapping } : undefined;
+  }
+
+  async createInfrastructureOrganizationMapping(mapping: import('./database.js').InfrastructureOrganizationMapping): Promise<void> {
+    const existing = this.infrastructureOrganizationMappings.get(mapping.legacyOrganizationId);
+    if (existing && existing.workspaceId !== mapping.workspaceId) {
+      throw new Error('Legacy infrastructure organization is already mapped to another Deplogram workspace.');
+    }
+    if (!existing) this.infrastructureOrganizationMappings.set(mapping.legacyOrganizationId, { ...mapping });
+  }
+
+  async getInfrastructureOrganizationMapping(legacyOrganizationId: string): Promise<import('./database.js').InfrastructureOrganizationMapping | undefined> {
+    const mapping = this.infrastructureOrganizationMappings.get(legacyOrganizationId);
+    return mapping ? { ...mapping } : undefined;
+  }
+
+
+  async getInfrastructureOrganizationMappingByWorkspaceId(workspaceId: string): Promise<import('./database.js').InfrastructureOrganizationMapping | undefined> {
+    const mapping = [...this.infrastructureOrganizationMappings.values()].find((item) => item.workspaceId === workspaceId);
+    return mapping ? { ...mapping } : undefined;
+  }
+
+  async getInfrastructureTenantMappingByLegacyOrganizationId(legacyOrganizationId: string): Promise<import('./database.js').InfrastructureTenantMapping | undefined> {
+    const mapping = [...this.infrastructureTenantMappings.values()].find((item) => item.legacyOrganizationId === legacyOrganizationId);
+    return mapping ? { ...mapping } : undefined;
+  }
+
   async getConnection(userId: string): Promise<GitConnection> {
     const connection = this.gitConnections.get(userId);
     const connected = Boolean(connection?.connected);
@@ -1030,6 +1207,8 @@ export class InMemoryDatabase implements Database {
       provider: 'github',
       connected,
       account: connected ? connection?.account ?? null : null,
+      accessToken: connected ? (connection?.accessToken ?? undefined) : undefined,
+      lastSyncedAt: connected ? (connection?.lastSyncedAt ?? undefined) : undefined,
     };
   }
 
@@ -1040,6 +1219,22 @@ export class InMemoryDatabase implements Database {
     return repositories.filter((repository) =>
       repository.fullName.toLowerCase().includes(needle),
     );
+  }
+
+  async getRepositoryArchive(userId: string, repositoryId: string, ref: string): Promise<Buffer> {
+    const repository = this.repositories.get(repositoryId);
+    const connection = this.gitConnections.get(userId);
+    if (!repository || repository.userId !== userId) throw new Error('Repository not found');
+    if (!connection?.accessToken) throw new Error('GitHub access token is not available in the in-memory adapter');
+    if (!ref || ref.length > 128 || /[\\r\\n]/.test(ref)) throw new Error('Invalid repository ref');
+    const [owner, name] = repository.fullName.split('/');
+    const response = await fetch(`https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/tarball/${encodeURIComponent(ref)}`, {
+      headers: { Authorization: `Bearer ${connection.accessToken}`, 'User-Agent': 'deplogram-backend', Accept: 'application/vnd.github+json' },
+      signal: AbortSignal.timeout(30_000),
+      redirect: 'follow',
+    });
+    if (!response.ok) throw new Error(`GitHub could not provide the selected source revision (HTTP ${response.status})`);
+    return Buffer.from(await response.arrayBuffer());
   }
 
   async getBranches(repositoryId: string): Promise<GitBranch[]> {
@@ -1129,46 +1324,103 @@ export class InMemoryDatabase implements Database {
   }
 
   async githubAuthCallback(code: string, state: string): Promise<{ userId: string; account: string }> {
-    // Exchanges the OAuth code for a GitHub access token when a real client
-    // secret is configured; otherwise records a demo connection keyed by state.
+    // Exchange the OAuth code for a GitHub access token. There is no demo
+    // connection: if GitHub OAuth is not configured or the exchange fails we
+    // surface an error instead of inventing a repository.
     const clientId = process.env.GITHUB_CLIENT_ID;
     const clientSecret = process.env.GITHUB_CLIENT_SECRET;
-    let accessToken: string | null = null;
-    if (clientId && clientSecret) {
-      try {
-        const res = await fetch('https://github.com/login/oauth/access_token', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-          },
-          body: JSON.stringify({ client_id: clientId, client_secret: clientSecret, code }),
+    if (!clientId || !clientSecret) {
+      throw new Error('GitHub OAuth is not configured: set GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET');
+    }
+    if (!code) throw new Error('GitHub OAuth callback is missing the authorization code');
+    const res = await fetch('https://github.com/login/oauth/access_token', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({ client_id: clientId, client_secret: clientSecret, code }),
+    });
+    const json: any = await res.json().catch(() => ({}));
+    const accessToken: string | null = json.access_token ?? null;
+    if (!accessToken) {
+      throw new Error(`GitHub authorization failed: ${json.error_description ?? json.error ?? 'no access token returned'}`);
+    }
+    const userId = state;
+    if (!userId) throw new Error('GitHub OAuth callback is missing the state (user id)');
+    const account = await this.fetchGitHubAccount(accessToken);
+    this.gitConnections.set(userId, { connected: true, account, accessToken, lastSyncedAt: null });
+    await this.syncRepositories(userId, accessToken);
+    return { userId, account };
+  }
+
+  /** Pull the connected account's repositories from GitHub and seed them locally. */
+  async syncRepositories(userId: string, accessToken: string): Promise<void> {
+    let repos: Array<{ id: number; full_name: string; private: boolean; default_branch: string; updated_at: string }> = [];
+    try {
+      let page = 1;
+      while (true) {
+        const res = await fetch(`https://api.github.com/user/repos?per_page=100&page=${page}&sort=updated`, {
+          headers: { Authorization: `Bearer ${accessToken}`, 'User-Agent': 'deplogram-backend', Accept: 'application/vnd.github+json' },
         });
-        const json = await res.json();
-        accessToken = json.access_token ?? null;
-      } catch {
-        accessToken = null;
+        if (!res.ok) break;
+        const pageRepos = await res.json();
+        if (!Array.isArray(pageRepos) || pageRepos.length === 0) break;
+        repos = repos.concat(pageRepos);
+        page += 1;
+        if (pageRepos.length < 100) break;
+      }
+    } catch {
+      // ignore
+    }
+
+    // Clear old repos for this user, then insert fresh.
+    for (const [repoId, repo] of this.repositories.entries()) {
+      if (repo.userId === userId) {
+        this.repositories.delete(repoId);
+        this.branches.delete(repoId);
       }
     }
-    const userId = state || 'user_anonymous';
-    const account = accessToken ? await this.fetchGitHubAccount(accessToken) : 'demo';
-    this.gitConnections.set(userId, { connected: true, account });
-    const repoId = `repo_${userId}`;
-    if (!this.repositories.has(repoId)) {
+
+    for (const repo of repos) {
+      const repoId = `repo_${repo.id}`;
       this.repositories.set(repoId, {
         id: repoId,
-        fullName: `${account}/demo-repo`,
-        private: true,
-        defaultBranch: 'main',
-        updatedAt: isoNow(),
+        fullName: repo.full_name,
+        private: Boolean(repo.private),
+        defaultBranch: repo.default_branch,
+        updatedAt: repo.updated_at,
         projectId: null,
+        rootDirectory: null,
         userId,
       });
-      this.branches.set(repoId, [
-        { name: 'main', commit: { sha: 'a1b2c3d', message: 'Initial commit' } },
-      ]);
+      await this.syncGitHubBranches(repoId, accessToken, repo.full_name);
     }
-    return { userId, account };
+
+    // Record when this user's repositories were last synced from GitHub.
+    const existing = this.gitConnections.get(userId);
+    if (existing) {
+      this.gitConnections.set(userId, { ...existing, lastSyncedAt: new Date().toISOString() });
+    }
+  }
+
+  /** Pull branches for one repository from GitHub. */
+  private async syncGitHubBranches(repoId: string, accessToken: string, fullName: string): Promise<void> {
+    const [owner, name] = fullName.split('/');
+    try {
+      const res = await fetch(`https://api.github.com/repos/${owner}/${name}/branches?per_page=100`, {
+        headers: { Authorization: `Bearer ${accessToken}`, 'User-Agent': 'deplogram-backend', Accept: 'application/vnd.github+json' },
+      });
+      if (!res.ok) return;
+      const branches = await res.json();
+      if (!Array.isArray(branches)) return;
+      this.branches.set(
+        repoId,
+        branches.map((b: any) => ({ name: b.name, commit: { sha: b.commit?.sha ?? '', message: b.commit?.commit?.message ?? '' } })),
+      );
+    } catch {
+      // ignore
+    }
   }
 
   private async fetchGitHubAccount(accessToken: string): Promise<string> {
@@ -1211,7 +1463,7 @@ export class InMemoryDatabase implements Database {
   async createPad(
     userId: string,
     name: string,
-    template: 'static' | 'node' | 'python',
+    template: string,
   ): Promise<CodePad> {
     const runtime = template;
     const entry = runtime === 'static' ? 'index.html' : runtime === 'node' ? 'index.js' : 'main.py';
@@ -1233,6 +1485,7 @@ export class InMemoryDatabase implements Database {
             ];
     const pad: CodePad = {
       id: newId('pad'),
+      userId,
       name,
       runtime,
       entry,
@@ -1299,7 +1552,7 @@ export class InMemoryDatabase implements Database {
     if (!pad) return undefined;
     const runId = newId('run');
     const script = padScript(pad);
-    this.runs.set(runId, { startedAt: Date.now(), script, exitCode: 0 });
+    this.runs.set(runId, { startedAt: Date.now(), script, exitCode: 0, padId: id });
     return runId;
   }
 
@@ -1327,6 +1580,14 @@ export class InMemoryDatabase implements Database {
       done,
       exitCode: done ? run.exitCode : null,
     };
+  }
+
+  async ownsRun(userId: string, runId: string): Promise<boolean> {
+    const run = this.runs.get(runId);
+    if (!run) return false;
+    const pad = this.pads.get(run.padId);
+    if (!pad) return false;
+    return pad.userId === userId;
   }
 
   async deployPad(id: string): Promise<{ project: ProjectSummary; deployment: Deployment } | undefined> {
@@ -1363,7 +1624,9 @@ export class InMemoryDatabase implements Database {
       });
     }
     const config: ProjectConfigInput = {
+      installCommand: null,
       buildCommand: null,
+      outputDirectory: null,
       startCommand: pad.runtime === 'static' ? null : pad.runtime === 'node' ? `node ${pad.entry}` : `python ${pad.entry}`,
       port: pad.runtime === 'static' ? null : pad.runtime === 'node' ? 3000 : 8000,
       rootDirectory: null,
@@ -1583,6 +1846,31 @@ export class InMemoryDatabase implements Database {
     return {
       url: publicUrl,
       expiresAt: new Date(Date.now() + ms).toISOString(),
+    };
+  }
+
+  async getStorageUsage(workspaceId: string): Promise<number> {
+    const prefix = `${workspaceId}/`;
+    let total = 0;
+    for (const [path, item] of this.storage) {
+      if (path.startsWith(prefix) && item.kind === 'file') {
+        total += item.size;
+      }
+    }
+    return total;
+  }
+
+  async downloadStorage(
+    path: string,
+  ): Promise<{ bytes: Buffer | null; contentType: string | null; name: string | null } | undefined> {
+    const item = this.storage.get(path);
+    if (!item || item.kind !== 'file') return undefined;
+    const content = this.storageContents.get(path);
+    const bytes = content?.bytes ? Buffer.from(content.bytes) : null;
+    return {
+      bytes,
+      contentType: item.contentType ?? null,
+      name: item.name,
     };
   }
 

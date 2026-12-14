@@ -1,9 +1,8 @@
 /**
  * `DatabaseService` is the single persistence entry point used by every feature
- * service and controller. It delegates to either the in-memory engine (default,
- * used locally and in tests) or the Postgres engine when `DATABASE_URL` is set
- * (Postgres, Supabase, Neon, …), so data and sessions survive deploys and cold
- * starts.
+ * service and controller. MongoDB is the sole persistence engine. The service
+ * fails fast when MongoDB is missing or unreachable, so sessions and workspace
+ * ownership cannot silently disappear on a cold start.
  *
  * There is no shared singleton current user: every method takes an explicit
  * `userId` / `workspaceId`, and the HTTP layer resolves the requesting user from
@@ -12,34 +11,32 @@
 import { Injectable, OnModuleInit, Logger } from '@nestjs/common';
 
 import { Database } from './database.js';
-import { InMemoryDatabase } from './in-memory-database.js';
-import { PostgresDatabase } from './postgres-database.js';
+import { MongoDatabase } from './mongo-database.js';
 
 @Injectable()
 export class DatabaseService implements OnModuleInit {
+  static instance: DatabaseService | null = null;
   private readonly logger = new Logger(DatabaseService.name);
-  private db: Database;
+  private db: MongoDatabase;
 
   constructor() {
-    this.db = process.env.DATABASE_URL ? new PostgresDatabase(process.env.DATABASE_URL) : new InMemoryDatabase();
+    DatabaseService.instance = this;
+    const mongoUri = process.env.MONGODB_URI?.trim() || process.env.DATABASE_URL?.trim();
+    if (!mongoUri || !/^mongodb(\+srv)?:\/\//i.test(mongoUri)) {
+      throw new Error('MongoDB is required. Set MONGODB_URI or DATABASE_URL to a mongodb:// URI.');
+    }
+    process.env.MONGODB_URI = mongoUri;
+    this.db = new MongoDatabase();
+    return;
   }
 
   async onModuleInit(): Promise<void> {
-    if (this.db instanceof PostgresDatabase) {
-      await this.db.connect();
-    }
+    await this.db.connect();
+    this.logger.log('Database ready: MongoDB');
   }
 
   /** The engine currently in use, for tests that need to inspect state. */
   get engine(): Database {
-    return this.db;
-  }
-
-  /** Raw access to the in-memory engine (tests only). */
-  get inMemory(): InMemoryDatabase {
-    if (!(this.db instanceof InMemoryDatabase)) {
-      throw new Error('in-memory engine is not active');
-    }
     return this.db;
   }
 
@@ -56,6 +53,9 @@ export class DatabaseService implements OnModuleInit {
   }
   signIn(email: string, password: string): Promise<import('../types.js').Viewer> {
     return this.db.signIn(email, password);
+  }
+  findOrCreateOAuthUser(email: string, name: string, image: string | null): Promise<import('../types.js').Viewer> {
+    return this.db.findOrCreateOAuthUser(email, name, image);
   }
   changePassword(userId: string, current: string, next: string): Promise<void> {
     return this.db.changePassword(userId, current, next);
@@ -157,6 +157,7 @@ export class DatabaseService implements OnModuleInit {
         rootDirectory: string | null;
       };
       env: { key: string; value: string }[];
+      target?: import('../types.js').ProjectDeploymentTarget | null;
     },
     id?: string,
   ): Promise<import('../types.js').Project> {
@@ -174,14 +175,25 @@ export class DatabaseService implements OnModuleInit {
       name?: string;
       branch?: string;
       config?: {
+        installCommand?: string | null;
         buildCommand?: string | null;
+        outputDirectory?: string | null;
         startCommand?: string | null;
         port?: number | null;
         rootDirectory?: string | null;
+        customDomains?: string[] | null;
       };
+      target?: import('../types.js').ProjectDeploymentTarget | null;
     },
   ): Promise<import('../types.js').Project | undefined> {
     return this.db.updateProject(id, update);
+  }
+
+  updateProjectTarget(
+    projectId: string,
+    target: { provider: 'nairacloud'; resourceId: string; label?: string } | { provider: 'ssh'; resourceId: string; label?: string },
+  ): Promise<import('../types.js').Project | undefined> {
+    return this.db.updateProject(projectId, { target });
   }
   deleteProject(id: string): Promise<void> {
     return this.db.deleteProject(id);
@@ -396,6 +408,9 @@ export class DatabaseService implements OnModuleInit {
   ): Promise<{ project: import('../types.js').ProjectSummary; deployment: import('../types.js').Deployment } | undefined> {
     return this.db.deployPad(id);
   }
+  ownsRun(userId: string, runId: string): Promise<boolean> {
+    return this.db.ownsRun(userId, runId);
+  }
 
   // ── storage ──────────────────────────────────────────────────────────────────
 
@@ -452,6 +467,11 @@ export class DatabaseService implements OnModuleInit {
   ): Promise<{ url: string; expiresAt: string } | undefined> {
     return this.db.createStorageLink(path, expiresIn);
   }
+  downloadStorage(
+    path: string,
+  ): Promise<{ bytes: Buffer | null; contentType: string | null; name: string | null } | undefined> {
+    return this.db.downloadStorage(path);
+  }
 
   // ── webhooks ─────────────────────────────────────────────────────────────────
 
@@ -475,6 +495,63 @@ export class DatabaseService implements OnModuleInit {
   }
   getWebhookRequest(id: string): Promise<import('../types.js').WebhookRequest | undefined> {
     return this.db.getWebhookRequest(id);
+  }
+
+  // ── linked infrastructure providers ──────────────────────────────────────────
+  saveNairaCloudConnection(connection: import('./database.js').EncryptedProviderConnection): Promise<void> {
+    return this.db.saveNairaCloudConnection(connection);
+  }
+  getNairaCloudConnection(userId: string): Promise<import('./database.js').EncryptedProviderConnection | undefined> {
+    return this.db.getNairaCloudConnection(userId);
+  }
+  createInfrastructureSshKey(input: Omit<import('./database.js').InfrastructureSshKey, 'id' | 'createdAt'>): Promise<import('./database.js').InfrastructureSshKey> {
+    return this.db.createInfrastructureSshKey(input);
+  }
+  listInfrastructureSshKeys(workspaceId: string): Promise<import('./database.js').InfrastructureSshKey[]> {
+    return this.db.listInfrastructureSshKeys(workspaceId);
+  }
+  deleteInfrastructureSshKey(workspaceId: string, id: string): Promise<boolean> {
+    return this.db.deleteInfrastructureSshKey(workspaceId, id);
+  }
+  createInfrastructureResource(input: Omit<import('./database.js').InfrastructureResource, 'id' | 'createdAt' | 'updatedAt'>): Promise<import('./database.js').InfrastructureResource> {
+    return this.db.createInfrastructureResource(input);
+  }
+  listInfrastructureResources(workspaceId: string, kind?: import('./database.js').InfrastructureResourceKind): Promise<import('./database.js').InfrastructureResource[]> {
+    return this.db.listInfrastructureResources(workspaceId, kind);
+  }
+  getInfrastructureResource(workspaceId: string, id: string): Promise<import('./database.js').InfrastructureResource | undefined> {
+    return this.db.getInfrastructureResource(workspaceId, id);
+  }
+  deleteInfrastructureResource(workspaceId: string, id: string): Promise<boolean> {
+    return this.db.deleteInfrastructureResource(workspaceId, id);
+  }
+  updateInfrastructureResourceStatus(
+    workspaceId: string,
+    id: string,
+    status: import('./database.js').InfrastructureResourceStatus,
+  ): Promise<import('./database.js').InfrastructureResource | undefined> {
+    return this.db.updateInfrastructureResourceStatus(workspaceId, id, status);
+  }
+  createInfrastructureTenantMapping(mapping: import('./database.js').InfrastructureTenantMapping): Promise<void> {
+    return this.db.createInfrastructureTenantMapping(mapping);
+  }
+  getInfrastructureTenantMapping(legacyUserId: string): Promise<import('./database.js').InfrastructureTenantMapping | undefined> {
+    return this.db.getInfrastructureTenantMapping(legacyUserId);
+  }
+  getInfrastructureTenantMappingByLegacyOrganizationId(legacyOrganizationId: string): Promise<import('./database.js').InfrastructureTenantMapping | undefined> {
+    return this.db.getInfrastructureTenantMappingByLegacyOrganizationId(legacyOrganizationId);
+  }
+  createInfrastructureOrganizationMapping(mapping: import('./database.js').InfrastructureOrganizationMapping): Promise<void> {
+    return this.db.createInfrastructureOrganizationMapping(mapping);
+  }
+  getInfrastructureOrganizationMapping(legacyOrganizationId: string): Promise<import('./database.js').InfrastructureOrganizationMapping | undefined> {
+    return this.db.getInfrastructureOrganizationMapping(legacyOrganizationId);
+  }
+  getInfrastructureOrganizationMappingByWorkspaceId(workspaceId: string): Promise<import('./database.js').InfrastructureOrganizationMapping | undefined> {
+    return this.db.getInfrastructureOrganizationMappingByWorkspaceId(workspaceId);
+  }
+  deleteNairaCloudConnection(userId: string): Promise<void> {
+    return this.db.deleteNairaCloudConnection(userId);
   }
 
   // ── APIs ─────────────────────────────────────────────────────────────────────

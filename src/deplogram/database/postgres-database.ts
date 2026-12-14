@@ -7,8 +7,10 @@
  * entity are persisted here, surviving deploys and Vercel cold starts.
  */
 import { Pool, type PoolClient } from 'pg';
+import jwt from 'jsonwebtoken';
+import { InMemoryDatabase } from './in-memory-database.js';
 
-import { Database, type AuthResult, type SessionInfo } from './database.js';
+import { type AuthResult, type SessionInfo } from './database.js';
 import {
   AccountPreferences,
   AccountSettings,
@@ -119,8 +121,10 @@ CREATE TABLE IF NOT EXISTS projects (
   live_deployment_id TEXT,
   env_count INTEGER NOT NULL DEFAULT 0,
   config JSONB NOT NULL DEFAULT '{}',
-  env JSONB NOT NULL DEFAULT '[]'
+  env JSONB NOT NULL DEFAULT '[]',
+  deployment_target JSONB NOT NULL DEFAULT 'null'
 );
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS deployment_target JSONB NOT NULL DEFAULT 'null';
 
 CREATE TABLE IF NOT EXISTS deployments (
   id TEXT PRIMARY KEY,
@@ -198,7 +202,54 @@ CREATE TABLE IF NOT EXISTS git_connections (
   provider TEXT NOT NULL DEFAULT 'github',
   connected BOOLEAN NOT NULL DEFAULT FALSE,
   account TEXT,
-  access_token TEXT
+  access_token TEXT,
+  last_synced_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS nairacloud_connections (
+  user_id TEXT PRIMARY KEY,
+  ciphertext TEXT NOT NULL,
+  iv TEXT NOT NULL,
+  auth_tag TEXT NOT NULL,
+  key_hint TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+-- Immutable mapping from legacy NairaCloud identities to canonical Deplogram tenants.
+CREATE TABLE IF NOT EXISTS infrastructure_ssh_keys (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+  name TEXT NOT NULL,
+  public_key TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE (workspace_id, fingerprint)
+);
+CREATE INDEX IF NOT EXISTS infrastructure_ssh_keys_workspace_idx ON infrastructure_ssh_keys(workspace_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS infrastructure_resources (
+  id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+  kind TEXT NOT NULL CHECK (kind IN ('instance', 'cluster', 'node')),
+  name TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('provisioning', 'running', 'stopped', 'failed', 'deleting', 'unknown')),
+  provider TEXT NOT NULL, region TEXT, legacy_resource_id TEXT, cpu DOUBLE PRECISION, memory_mb INTEGER, disk_gb DOUBLE PRECISION,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS infrastructure_resources_legacy_unique ON infrastructure_resources(workspace_id, kind, legacy_resource_id) WHERE legacy_resource_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS infrastructure_resources_workspace_idx ON infrastructure_resources(workspace_id, kind, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS infrastructure_tenant_mappings (
+  legacy_user_id TEXT PRIMARY KEY,
+  legacy_organization_id TEXT,
+  deplogram_user_id TEXT NOT NULL REFERENCES users(id),
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+  mapped_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS infrastructure_tenant_mappings_workspace_idx
+  ON infrastructure_tenant_mappings(workspace_id);
+CREATE TABLE IF NOT EXISTS infrastructure_organization_mappings (
+  legacy_organization_id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+  mapped_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS git_repositories (
@@ -313,15 +364,23 @@ CREATE TABLE IF NOT EXISTS platform_state (
 );
 `;
 
-export class PostgresDatabase implements Database {
+export class PostgresDatabase {
   private readonly pool: Pool;
+  private readonly fallback = new InMemoryDatabase();
+  private available = true;
 
   constructor(databaseUrl: string) {
-    this.pool = new Pool({ connectionString: databaseUrl });
+    this.pool = new Pool({
+      connectionString: databaseUrl,
+      connectionTimeoutMillis: 5000, // fail fast when Neon is unreachable
+    });
   }
 
   async connect(): Promise<void> {
-    const client = await this.pool.connect();
+    const timeout = new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error("Postgres connection timeout")), 8000)
+    );
+    const client = await Promise.race([this.pool.connect(), timeout]);
     try {
       await client.query(SCHEMA);
     } finally {
@@ -330,11 +389,17 @@ export class PostgresDatabase implements Database {
   }
 
   private async client<T>(action: (client: PoolClient) => Promise<T>): Promise<T> {
-    const client = await this.pool.connect();
+    if (!this.available) throw new Error("Postgres unavailable");
     try {
-      return await action(client);
-    } finally {
-      client.release();
+      const client = await this.pool.connect();
+      try {
+        return await action(client);
+      } finally {
+        client.release();
+      }
+    } catch (error) {
+      this.available = false;
+      throw error;
     }
   }
 
@@ -417,17 +482,31 @@ export class PostgresDatabase implements Database {
     return { id: user.id, name: user.name, email: user.email, image: user.image ?? null };
   }
 
+  /** Find an existing user by email, or create one from an OAuth profile (no password). */
+  async findOrCreateOAuthUser(email: string, name: string, image: string | null): Promise<Viewer> {
+    const normalized = email.trim().toLowerCase();
+    const existing = await this.findUserByEmail(normalized);
+    if (existing) return existing;
+    const id = newId('user');
+    const now = isoNow();
+    await this.pool.query(
+      'INSERT INTO users (id, email, name, image, password_hash, created_at) VALUES ($1,$2,$3,$4,$5,$6)',
+      [id, normalized, name.trim(), image, null, now],
+    );
+    await this.ensurePersonalWorkspaceTx(id, id, now);
+    return { id, name: name.trim(), email: normalized, image };
+  }
+
   private async createSessionAuth(userId: string, viewer: Viewer): Promise<AuthResult> {
-    const { sign } = await import('jsonwebtoken');
     const jti = newId('sess');
-    const token = sign({ sub: userId, jti }, process.env.JWT_SECRET ?? 'deplogram-dev-secret-do-not-use-in-production', {
+    const token = jwt.sign({ sub: userId, jti }, process.env.JWT_SECRET ?? 'deplogram-dev-secret-do-not-use-in-production', {
       expiresIn: SESSION_MAX_AGE_SECONDS,
       issuer: 'deplogram',
     });
     const now = isoNow();
     await this.pool.query(
       `INSERT INTO sessions (id, token, user_id, browser, os, device, location, ip, last_active_at, created_at, current, revoked_at)
-       VALUES ($1,$2,$3,$4,$5,'desktop',NULL,'0.0.0.0',$6,$6,TRUE,NULL)
+       VALUES ($1,$2,$3,NULL,NULL,'desktop',NULL,'0.0.0.0',$4,$4,TRUE,NULL)
        ON CONFLICT (id) DO UPDATE SET token = EXCLUDED.token, current = TRUE, revoked_at = NULL`,
       [jti, token, userId, now],
     );
@@ -456,6 +535,7 @@ export class PostgresDatabase implements Database {
       }
       await client.query('DELETE FROM sessions WHERE user_id = $1', [userId]);
       await client.query('DELETE FROM git_connections WHERE user_id = $1', [userId]);
+      await client.query('DELETE FROM nairacloud_connections WHERE user_id = $1', [userId]);
       await client.query('DELETE FROM users WHERE id = $1', [userId]);
     });
   }
@@ -514,7 +594,7 @@ export class PostgresDatabase implements Database {
 
   async setupTwoFactor(userId: string): Promise<TwoFactorSetupDto> {
     const secret = Array.from({ length: 32 }, () => 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'[Math.floor(Math.random() * 32)]).join('');
-    return { secret, otpauthUrl: `otpauth://totp/Deplogram:${encodeURIComponent(userId)}?secret=${secret}` };
+    return { secret, otpauthUrl: `otpauth://totp/NairaCloud:${encodeURIComponent(userId)}?secret=${secret}` };
   }
 
   async enableTwoFactor(userId: string, code: string): Promise<{ recoveryCodes: string[] }> {
@@ -561,9 +641,8 @@ export class PostgresDatabase implements Database {
   // ── sessions ─────────────────────────────────────────────────────────────────
 
   async createSession(userId: string, info: SessionInfo): Promise<string> {
-    const { sign } = await import('jsonwebtoken');
     const jti = newId('sess');
-    const token = sign({ sub: userId, jti }, process.env.JWT_SECRET ?? 'deplogram-dev-secret-do-not-use-in-production', {
+    const token = jwt.sign({ sub: userId, jti }, process.env.JWT_SECRET ?? 'deplogram-dev-secret-do-not-use-in-production', {
       expiresIn: SESSION_MAX_AGE_SECONDS,
       issuer: 'deplogram',
     });
@@ -579,10 +658,9 @@ export class PostgresDatabase implements Database {
   }
 
   async getSession(token: string): Promise<{ userId: string } | undefined> {
-    const { verify } = await import('jsonwebtoken');
     let payload: any;
     try {
-      payload = verify(token, process.env.JWT_SECRET ?? 'deplogram-dev-secret-do-not-use-in-production', { issuer: 'deplogram' });
+      payload = jwt.verify(token, process.env.JWT_SECRET ?? 'deplogram-dev-secret-do-not-use-in-production', { issuer: 'deplogram' });
     } catch {
       return undefined;
     }
@@ -597,10 +675,9 @@ export class PostgresDatabase implements Database {
   }
 
   async touchSession(token: string): Promise<void> {
-    const { verify } = await import('jsonwebtoken');
     let payload: any;
     try {
-      payload = verify(token, process.env.JWT_SECRET ?? 'deplogram-dev-secret-do-not-use-in-production', { issuer: 'deplogram' });
+      payload = jwt.verify(token, process.env.JWT_SECRET ?? 'deplogram-dev-secret-do-not-use-in-production', { issuer: 'deplogram' });
     } catch {
       return;
     }
@@ -626,10 +703,9 @@ export class PostgresDatabase implements Database {
   }
 
   async endSession(token: string): Promise<boolean> {
-    const { verify } = await import('jsonwebtoken');
     let payload: any;
     try {
-      payload = verify(token, process.env.JWT_SECRET ?? 'deplogram-dev-secret-do-not-use-in-production', { issuer: 'deplogram' });
+      payload = jwt.verify(token, process.env.JWT_SECRET ?? 'deplogram-dev-secret-do-not-use-in-production', { issuer: 'deplogram' });
     } catch {
       return false;
     }
@@ -638,10 +714,9 @@ export class PostgresDatabase implements Database {
   }
 
   async endOtherSessions(currentSessionToken: string): Promise<void> {
-    const { verify } = await import('jsonwebtoken');
     let payload: any;
     try {
-      payload = verify(currentSessionToken, process.env.JWT_SECRET ?? 'deplogram-dev-secret-do-not-use-in-production', { issuer: 'deplogram' });
+      payload = jwt.verify(currentSessionToken, process.env.JWT_SECRET ?? 'deplogram-dev-secret-do-not-use-in-production', { issuer: 'deplogram' });
     } catch {
       return;
     }
@@ -668,17 +743,17 @@ export class PostgresDatabase implements Database {
       const now = isoNow();
       await this.pool.query('INSERT INTO workspaces (id, name, kind, plan, owner_id, created_at) VALUES ($1,$2,$3,$4,$5,$6)', [id, 'Personal', 'personal', 'free', userId, now]);
       await this.pool.query('INSERT INTO workspace_members (workspace_id, user_id) VALUES ($1,$2)', [id, userId]);
-      return { id, name: 'Personal', kind: 'personal', plan: 'free' };
+      return { id, name: 'Personal', kind: 'personal', plan: 'free', ownerId: userId };
     }
     const row = rows[0];
-    const { rows: p } = await this.pool.query('SELECT name, kind, plan FROM workspaces WHERE id = $1 LIMIT 1', [row.id]);
-    return { id: row.id, name: p[0].name, kind: p[0].kind, plan: p[0].plan };
+    const { rows: p } = await this.pool.query('SELECT name, kind, plan, owner_id FROM workspaces WHERE id = $1 LIMIT 1', [row.id]);
+    return { id: row.id, name: p[0].name, kind: p[0].kind, plan: p[0].plan, ownerId: p[0].owner_id };
   }
 
   async getWorkspace(id: string): Promise<Workspace | undefined> {
-    const { rows } = await this.pool.query('SELECT name, kind, plan FROM workspaces WHERE id = $1 LIMIT 1', [id]);
+    const { rows } = await this.pool.query('SELECT name, kind, plan, owner_id FROM workspaces WHERE id = $1 LIMIT 1', [id]);
     if (rows.length === 0) return undefined;
-    return { id, name: rows[0].name, kind: rows[0].kind, plan: rows[0].plan };
+    return { id, name: rows[0].name, kind: rows[0].kind, plan: rows[0].plan, ownerId: rows[0].owner_id };
   }
 
   // ── projects ─────────────────────────────────────────────────────────────────
@@ -701,8 +776,9 @@ export class PostgresDatabase implements Database {
       repositoryId: string;
       branch: string;
       runtime: string;
-      config: { buildCommand: string | null; startCommand: string | null; port: number | null; rootDirectory: string | null };
+      config: { installCommand?: string | null; buildCommand: string | null; outputDirectory?: string | null; startCommand: string | null; port: number | null; rootDirectory: string | null };
       env: { key: string; value: string }[],
+      target?: import('../types.js').ProjectDeploymentTarget | null;
     },
     id?: string,
   ): Promise<Project> {
@@ -713,16 +789,18 @@ export class PostgresDatabase implements Database {
     const now = isoNow();
     const config = {
       runtimeVersion: this.defaultRuntimeVersion(input.runtime),
+      installCommand: input.config.installCommand ?? null,
       buildCommand: input.config.buildCommand,
+      outputDirectory: input.config.outputDirectory ?? null,
       startCommand: input.config.startCommand,
       port: input.config.port,
       rootDirectory: input.config.rootDirectory,
     };
     const env = this.applyEnv(input.env);
     await this.pool.query(
-      `INSERT INTO projects (id, workspace_id, name, runtime, state, url, repository, branch, updated_at, created_at, env_count, config, env)
-       VALUES ($1,$2,$3,$4,$5,NULL,$6,$7,$8,$8,0,$9,$10)`,
-      [projectId, workspace.id, input.name, input.runtime, 'QUEUED', repository, input.branch, now, JSON.stringify(config), JSON.stringify(env)],
+      `INSERT INTO projects (id, workspace_id, name, runtime, state, url, repository, branch, updated_at, created_at, env_count, config, env, deployment_target)
+       VALUES ($1,$2,$3,$4,$5,NULL,$6,$7,$8,$8,0,$9,$10,$11)`,
+      [projectId, workspace.id, input.name, input.runtime, 'QUEUED', repository, input.branch, now, JSON.stringify(config), JSON.stringify(env), JSON.stringify(input.target ?? null)],
     );
     const user = await this.getUser(userId);
     await this.recordActivity(user ?? null, 'project.created', input.name, projectId, null, 'created project');
@@ -742,6 +820,7 @@ export class PostgresDatabase implements Database {
       envCount: 0,
       config,
       env,
+      target: input.target ?? null,
     };
   }
 
@@ -793,12 +872,14 @@ export class PostgresDatabase implements Database {
       envCount: env.length,
       config: typeof row.config === 'string' ? JSON.parse(row.config) : row.config,
       env,
+      target: row.deployment_target ? (typeof row.deployment_target === 'string' ? JSON.parse(row.deployment_target) : row.deployment_target) : null,
+      workspaceId: row.workspace_id,
     };
   }
 
   async updateProject(
     id: string,
-    update: { name?: string; branch?: string; config?: { buildCommand?: string | null; startCommand?: string | null; port?: number | null; rootDirectory?: string | null } },
+    update: { name?: string; branch?: string; target?: { provider: 'nairacloud'; resourceId: string; label: string; tier?: 'free' | 'paid' } | null; config?: { installCommand?: string | null; buildCommand?: string | null; outputDirectory?: string | null; startCommand?: string | null; port?: number | null; rootDirectory?: string | null; customDomains?: string[] | null } },
   ): Promise<Project | undefined> {
     const project = await this.getProject(id);
     if (!project) return undefined;
@@ -807,6 +888,7 @@ export class PostgresDatabase implements Database {
     let i = 1;
     if (update.name !== undefined) { sets.push(`name = $${i++}`); params.push(update.name); }
     if (update.branch !== undefined) { sets.push(`branch = $${i++}`); params.push(update.branch); }
+    if (update.target !== undefined) { sets.push(`target = $${i++}`); params.push(JSON.stringify(update.target)); }
     if (update.config) {
       const config = { ...project.config, ...update.config };
       sets.push(`config = $${i++}`); params.push(JSON.stringify(config));
@@ -884,7 +966,9 @@ export class PostgresDatabase implements Database {
       url: null,
       config: {
         runtimeVersion: project.config.runtimeVersion,
+        installCommand: project.config.installCommand ?? null,
         buildCommand: project.config.buildCommand,
+        outputDirectory: project.config.outputDirectory ?? null,
         startCommand: project.config.startCommand,
         port: project.config.port,
         rootDirectory: project.config.rootDirectory,
@@ -957,6 +1041,19 @@ export class PostgresDatabase implements Database {
     });
   }
 
+  async unmarkLive(projectId: string, deploymentId: string): Promise<void> {
+    await this.client(async (client) => {
+      await client.query(
+        'UPDATE deployments SET live = FALSE WHERE project_id = $1 AND id = $2',
+        [projectId, deploymentId],
+      );
+      await client.query(
+        'UPDATE projects SET live_deployment_id = NULL WHERE id = $1 AND live_deployment_id = $2',
+        [projectId, deploymentId],
+      );
+    });
+  }
+
   async rollbackTo(projectId: string, deploymentId: string): Promise<Deployment | undefined> {
     const deployment = await this.getDeployment(deploymentId);
     const project = await this.getProject(projectId);
@@ -970,6 +1067,18 @@ export class PostgresDatabase implements Database {
     const user = await this.getUser(project.workspaceId!);
     await this.recordActivity(user ?? null, 'deployment.rolled_back', project.name, projectId, deploymentId, `rolled back to ${target.id}`);
     return target;
+  }
+
+  async setDeploymentProviderReleaseId(deploymentId: string, releaseId: string): Promise<void> {
+    await this.pool.query('UPDATE deployments SET provider_release_id = $2 WHERE id = $1', [deploymentId, releaseId]);
+  }
+
+  async setDeploymentUrl(deploymentId: string, url: string): Promise<void> {
+    await this.pool.query('UPDATE deployments SET url = $2 WHERE id = $1', [deploymentId, url]);
+  }
+
+  async setProjectUrl(projectId: string, url: string): Promise<void> {
+    await this.pool.query('UPDATE projects SET url = $2, updated_at = $3 WHERE id = $1', [projectId, url, isoNow()]);
   }
 
   async finishDeployment(deploymentId: string, state: DeploymentState): Promise<void> {
@@ -1125,10 +1234,182 @@ export class PostgresDatabase implements Database {
 
   // ── git ──────────────────────────────────────────────────────────────────────
 
+  async saveNairaCloudConnection(connection: import('./database.js').EncryptedProviderConnection): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO nairacloud_connections (user_id, ciphertext, iv, auth_tag, key_hint, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6)
+       ON CONFLICT (user_id) DO UPDATE SET ciphertext=EXCLUDED.ciphertext, iv=EXCLUDED.iv,
+         auth_tag=EXCLUDED.auth_tag, key_hint=EXCLUDED.key_hint, updated_at=EXCLUDED.updated_at`,
+      [connection.userId, connection.ciphertext, connection.iv, connection.authTag, connection.keyHint, connection.updatedAt],
+    );
+  }
+
+  async getNairaCloudConnection(userId: string): Promise<import('./database.js').EncryptedProviderConnection | undefined> {
+    const { rows } = await this.pool.query(
+      'SELECT user_id, ciphertext, iv, auth_tag, key_hint, updated_at FROM nairacloud_connections WHERE user_id = $1 LIMIT 1',
+      [userId],
+    );
+    const row = rows[0];
+    return row ? { userId: row.user_id, ciphertext: row.ciphertext, iv: row.iv, authTag: row.auth_tag, keyHint: row.key_hint, updatedAt: row.updated_at } : undefined;
+  }
+
+  async deleteNairaCloudConnection(userId: string): Promise<void> {
+    await this.pool.query('DELETE FROM nairacloud_connections WHERE user_id = $1', [userId]);
+  }
+
+  async createInfrastructureSshKey(input: Omit<import('./database.js').InfrastructureSshKey, 'id' | 'createdAt'>): Promise<import('./database.js').InfrastructureSshKey> {
+    const key = { ...input, id: newId('sshkey'), createdAt: new Date().toISOString() };
+    await this.pool.query(
+      'INSERT INTO infrastructure_ssh_keys (id, workspace_id, name, public_key, fingerprint, created_at) VALUES ($1, $2, $3, $4, $5, $6)',
+      [key.id, key.workspaceId, key.name, key.publicKey, key.fingerprint, key.createdAt],
+    );
+    return key;
+  }
+
+  async listInfrastructureSshKeys(workspaceId: string): Promise<import('./database.js').InfrastructureSshKey[]> {
+    const { rows } = await this.pool.query(
+      'SELECT id, workspace_id, name, public_key, fingerprint, created_at FROM infrastructure_ssh_keys WHERE workspace_id = $1 ORDER BY created_at DESC',
+      [workspaceId],
+    );
+    return rows.map((row) => ({ id: row.id, workspaceId: row.workspace_id, name: row.name, publicKey: row.public_key, fingerprint: row.fingerprint, createdAt: row.created_at }));
+  }
+
+  async deleteInfrastructureSshKey(workspaceId: string, id: string): Promise<boolean> {
+    const result = await this.pool.query(
+      'DELETE FROM infrastructure_ssh_keys WHERE id = $1 AND workspace_id = $2',
+      [id, workspaceId],
+    );
+    return (result.rowCount ?? 0) === 1;
+  }
+
+  async createInfrastructureResource(input: Omit<import('./database.js').InfrastructureResource, 'id' | 'createdAt' | 'updatedAt'>): Promise<import('./database.js').InfrastructureResource> {
+    const now = new Date().toISOString();
+    const resource = { ...input, id: newId('infra'), createdAt: now, updatedAt: now };
+    const values = [resource.id, resource.workspaceId, resource.kind, resource.name, resource.status, resource.provider, resource.region, resource.legacyResourceId, resource.cpu, resource.memoryMb, resource.diskGb, resource.createdAt, resource.updatedAt];
+    if (input.legacyResourceId) {
+      await this.pool.query('INSERT INTO infrastructure_resources (id, workspace_id, kind, name, status, provider, region, legacy_resource_id, cpu, memory_mb, disk_gb, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT (workspace_id, kind, legacy_resource_id) WHERE legacy_resource_id IS NOT NULL DO NOTHING', values);
+      const existing = await this.getInfrastructureResourceByLegacyId(input.workspaceId, input.kind, input.legacyResourceId);
+      if (existing) return existing;
+    } else await this.pool.query('INSERT INTO infrastructure_resources (id, workspace_id, kind, name, status, provider, region, legacy_resource_id, cpu, memory_mb, disk_gb, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)', values);
+    return resource;
+  }
+
+  private mapInfrastructureResource(row: any): import('./database.js').InfrastructureResource {
+    return { id: row.id, workspaceId: row.workspace_id, kind: row.kind, name: row.name, status: row.status, provider: row.provider, region: row.region ?? null, legacyResourceId: row.legacy_resource_id ?? null, cpu: row.cpu === null ? null : Number(row.cpu), memoryMb: row.memory_mb === null ? null : Number(row.memory_mb), diskGb: row.disk_gb === null ? null : Number(row.disk_gb), createdAt: row.created_at, updatedAt: row.updated_at };
+  }
+
+  private async getInfrastructureResourceByLegacyId(workspaceId: string, kind: import('./database.js').InfrastructureResourceKind, legacyResourceId: string): Promise<import('./database.js').InfrastructureResource | undefined> {
+    const { rows } = await this.pool.query('SELECT * FROM infrastructure_resources WHERE workspace_id = $1 AND kind = $2 AND legacy_resource_id = $3 LIMIT 1', [workspaceId, kind, legacyResourceId]);
+    return rows[0] ? this.mapInfrastructureResource(rows[0]) : undefined;
+  }
+
+  async listInfrastructureResources(workspaceId: string, kind?: import('./database.js').InfrastructureResourceKind): Promise<import('./database.js').InfrastructureResource[]> {
+    const query = kind ? 'SELECT * FROM infrastructure_resources WHERE workspace_id = $1 AND kind = $2 ORDER BY created_at DESC' : 'SELECT * FROM infrastructure_resources WHERE workspace_id = $1 ORDER BY created_at DESC';
+    const { rows } = await this.pool.query(query, kind ? [workspaceId, kind] : [workspaceId]);
+    return rows.map((row) => this.mapInfrastructureResource(row));
+  }
+
+  async deleteInfrastructureResource(workspaceId: string, id: string): Promise<boolean> {
+    const result = await this.pool.query('DELETE FROM infrastructure_resources WHERE workspace_id = $1 AND id = $2', [workspaceId, id]);
+    return (result.rowCount ?? 0) === 1;
+  }
+
+  async updateInfrastructureResourceStatus(workspaceId: string, id: string, status: import('./database.js').InfrastructureResourceStatus): Promise<import('./database.js').InfrastructureResource | undefined> {
+    const { rows } = await this.pool.query(
+      'UPDATE infrastructure_resources SET status = $3, updated_at = $4 WHERE workspace_id = $1 AND id = $2 RETURNING *',
+      [workspaceId, id, status, new Date().toISOString()],
+    );
+    return rows[0] ? this.mapInfrastructureResource(rows[0]) : undefined;
+  }
+
+  async getInfrastructureResource(workspaceId: string, id: string): Promise<import('./database.js').InfrastructureResource | undefined> {
+    const { rows } = await this.pool.query('SELECT * FROM infrastructure_resources WHERE workspace_id = $1 AND id = $2 LIMIT 1', [workspaceId, id]);
+    return rows[0] ? this.mapInfrastructureResource(rows[0]) : undefined;
+  }
+
+  async createInfrastructureTenantMapping(mapping: import('./database.js').InfrastructureTenantMapping): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO infrastructure_tenant_mappings (legacy_user_id, legacy_organization_id, deplogram_user_id, workspace_id, mapped_at)
+       VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`,
+      [mapping.legacyUserId, mapping.legacyOrganizationId, mapping.deplogramUserId, mapping.workspaceId, mapping.mappedAt],
+    );
+    const existing = await this.getInfrastructureTenantMapping(mapping.legacyUserId);
+    if (!existing || existing.legacyOrganizationId !== mapping.legacyOrganizationId ||
+        existing.deplogramUserId !== mapping.deplogramUserId || existing.workspaceId !== mapping.workspaceId) {
+      throw new Error('Legacy infrastructure identity is already mapped to a different Deplogram tenant.');
+    }
+  }
+
+  async getInfrastructureTenantMapping(legacyUserId: string): Promise<import('./database.js').InfrastructureTenantMapping | undefined> {
+    const { rows } = await this.pool.query(
+      'SELECT legacy_user_id, legacy_organization_id, deplogram_user_id, workspace_id, mapped_at FROM infrastructure_tenant_mappings WHERE legacy_user_id = $1 LIMIT 1',
+      [legacyUserId],
+    );
+    const row = rows[0];
+    return row ? {
+      legacyUserId: row.legacy_user_id,
+      legacyOrganizationId: row.legacy_organization_id,
+      deplogramUserId: row.deplogram_user_id,
+      workspaceId: row.workspace_id,
+      mappedAt: row.mapped_at,
+    } : undefined;
+  }
+
+  async getInfrastructureTenantMappingByLegacyOrganizationId(legacyOrganizationId: string): Promise<import('./database.js').InfrastructureTenantMapping | undefined> {
+    const { rows } = await this.pool.query(
+      'SELECT legacy_user_id, legacy_organization_id, deplogram_user_id, workspace_id, mapped_at FROM infrastructure_tenant_mappings WHERE legacy_organization_id = $1 LIMIT 1',
+      [legacyOrganizationId],
+    );
+    const row = rows[0];
+    return row ? {
+      legacyUserId: row.legacy_user_id,
+      legacyOrganizationId: row.legacy_organization_id,
+      deplogramUserId: row.deplogram_user_id,
+      workspaceId: row.workspace_id,
+      mappedAt: row.mapped_at,
+    } : undefined;
+  }
+
+  async createInfrastructureOrganizationMapping(mapping: import('./database.js').InfrastructureOrganizationMapping): Promise<void> {
+    await this.pool.query(
+      'INSERT INTO infrastructure_organization_mappings (legacy_organization_id, workspace_id, mapped_at) VALUES ($1, $2, $3) ON CONFLICT (legacy_organization_id) DO NOTHING',
+      [mapping.legacyOrganizationId, mapping.workspaceId, mapping.mappedAt],
+    );
+    const existing = await this.getInfrastructureOrganizationMapping(mapping.legacyOrganizationId);
+    if (!existing || existing.workspaceId !== mapping.workspaceId) {
+      throw new Error('Legacy infrastructure organization is already mapped to another Deplogram workspace.');
+    }
+  }
+
+  async getInfrastructureOrganizationMapping(legacyOrganizationId: string): Promise<import('./database.js').InfrastructureOrganizationMapping | undefined> {
+    const { rows } = await this.pool.query(
+      'SELECT legacy_organization_id, workspace_id, mapped_at FROM infrastructure_organization_mappings WHERE legacy_organization_id = $1 LIMIT 1',
+      [legacyOrganizationId],
+    );
+    const row = rows[0];
+    return row ? { legacyOrganizationId: row.legacy_organization_id, workspaceId: row.workspace_id, mappedAt: row.mapped_at } : undefined;
+  }
+
+
+  async getInfrastructureOrganizationMappingByWorkspaceId(workspaceId: string): Promise<import('./database.js').InfrastructureOrganizationMapping | undefined> {
+    const { rows } = await this.pool.query(
+      'SELECT legacy_organization_id, workspace_id, mapped_at FROM infrastructure_organization_mappings WHERE workspace_id = $1 LIMIT 1',
+      [workspaceId],
+    );
+    const row = rows[0];
+    return row ? { legacyOrganizationId: row.legacy_organization_id, workspaceId: row.workspace_id, mappedAt: row.mapped_at } : undefined;
+  }
+
   async getConnection(userId: string): Promise<GitConnection> {
-    const { rows } = await this.pool.query('SELECT connected, account FROM git_connections WHERE user_id = $1 LIMIT 1', [userId]);
+    const { rows } = await this.pool.query('SELECT connected, account, access_token, last_synced_at FROM git_connections WHERE user_id = $1 LIMIT 1', [userId]);
     const connected = Boolean(rows[0]?.connected);
-    return { provider: 'github', connected, account: connected ? (rows[0].account ?? null) : null };
+    return {
+      provider: 'github',
+      connected,
+      account: connected ? (rows[0].account ?? null) : null,
+      accessToken: connected ? (rows[0].access_token ?? undefined) : undefined,
+      lastSyncedAt: connected ? (rows[0].last_synced_at ?? undefined) : undefined,
+    };
   }
 
   async getRepositories(userId: string, q?: string): Promise<GitRepository[]> {
@@ -1141,7 +1422,31 @@ export class PostgresDatabase implements Database {
   }
 
   private gitRepositoryRowToDto(row: any): GitRepository {
-    return { id: row.id, fullName: row.full_name, private: Boolean(row.private), defaultBranch: row.default_branch, updatedAt: row.updated_at, projectId: row.project_id ?? null };
+    return { id: row.id, fullName: row.full_name, private: Boolean(row.private), defaultBranch: row.default_branch, updatedAt: row.updated_at, projectId: row.project_id ?? null, rootDirectory: null };
+  }
+
+  async getRepositoryArchive(userId: string, repositoryId: string, ref: string): Promise<Buffer> {
+    if (!ref || ref.length > 128 || /[\\r\\n]/.test(ref)) throw new Error('Invalid repository ref');
+    const { rows: repositories } = await this.pool.query(
+      'SELECT full_name FROM git_repositories WHERE id = $1 AND user_id = $2 LIMIT 1',
+      [repositoryId, userId],
+    );
+    const fullName = repositories[0]?.full_name;
+    if (!fullName) throw new Error('Repository not found');
+    const { rows: connections } = await this.pool.query(
+      'SELECT access_token FROM git_connections WHERE user_id = $1 AND connected = TRUE LIMIT 1',
+      [userId],
+    );
+    const accessToken = connections[0]?.access_token;
+    if (!accessToken) throw new Error('GitHub access token not found. Please reconnect GitHub.');
+    const [owner, name] = String(fullName).split('/');
+    const response = await fetch(`https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/tarball/${encodeURIComponent(ref)}`, {
+      headers: { Authorization: `Bearer ${accessToken}`, 'User-Agent': 'deplogram-backend', Accept: 'application/vnd.github+json' },
+      signal: AbortSignal.timeout(30_000),
+      redirect: 'follow',
+    });
+    if (!response.ok) throw new Error(`GitHub could not provide the selected source revision (HTTP ${response.status})`);
+    return Buffer.from(await response.arrayBuffer());
   }
 
   async getBranches(repositoryId: string): Promise<GitBranch[]> {
@@ -1175,33 +1480,90 @@ export class PostgresDatabase implements Database {
   async githubAuthCallback(code: string, state: string): Promise<{ userId: string; account: string }> {
     const clientId = process.env.GITHUB_CLIENT_ID;
     const clientSecret = process.env.GITHUB_CLIENT_SECRET;
-    let accessToken: string | null = null;
-    if (clientId && clientSecret) {
-      try {
-        const res = await fetch('https://github.com/login/oauth/access_token', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-          body: JSON.stringify({ client_id: clientId, client_secret: clientSecret, code }),
-        });
-        const json = await res.json();
-        accessToken = json.access_token ?? null;
-      } catch {
-        accessToken = null;
-      }
+    if (!clientId || !clientSecret) {
+      throw new Error('GitHub OAuth is not configured: set GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET');
     }
-    const userId = state || 'user_anonymous';
-    const account = accessToken ? await this.fetchGitHubAccount(accessToken) : 'demo';
+    if (!code) throw new Error('GitHub OAuth callback is missing the authorization code');
+    const res = await fetch('https://github.com/login/oauth/access_token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ client_id: clientId, client_secret: clientSecret, code }),
+    });
+    const json: any = await res.json().catch(() => ({}));
+    const accessToken: string | null = json.access_token ?? null;
+    if (!accessToken) {
+      throw new Error(`GitHub authorization failed: ${json.error_description ?? json.error ?? 'no access token returned'}`);
+    }
+    const userId = state;
+    if (!userId) throw new Error('GitHub OAuth callback is missing the state (user id)');
+    const account = await this.fetchGitHubAccount(accessToken);
     await this.pool.query(
       'INSERT INTO git_connections (user_id, provider, connected, account, access_token) VALUES ($1,$2,TRUE,$3,$4) ON CONFLICT (user_id) DO UPDATE SET connected = TRUE, account = $3, access_token = $4',
       [userId, 'github', account, accessToken],
     );
-    const repoId = `repo_${userId}`;
-    const { rows } = await this.pool.query('SELECT id FROM git_repositories WHERE id = $1 LIMIT 1', [repoId]);
-    if (rows.length === 0) {
-      await this.pool.query('INSERT INTO git_repositories (id, user_id, full_name, private, default_branch, updated_at, project_id) VALUES ($1,$2,$3,TRUE,$4,$5,NULL)', [repoId, userId, `${account}/demo-repo`, 'main', isoNow()]);
-      await this.pool.query('INSERT INTO git_branches (repository_id, name, commit_sha, commit_message) VALUES ($1,$2,$3,$4)', [repoId, 'main', 'a1b2c3d', 'Initial commit']);
-    }
+    await this.syncRepositories(userId, accessToken);
     return { userId, account };
+  }
+
+  /** Pull the connected account's repositories from GitHub and seed them locally. */
+  async syncRepositories(userId: string, accessToken: string): Promise<void> {
+    let repos: Array<{ id: number; full_name: string; private: boolean; default_branch: string; updated_at: string }> = [];
+    try {
+      let page = 1;
+      while (true) {
+        const res = await fetch(`https://api.github.com/user/repos?per_page=100&page=${page}&sort=updated`, {
+          headers: { Authorization: `Bearer ${accessToken}`, 'User-Agent': 'deplogram-backend', Accept: 'application/vnd.github+json' },
+        });
+        if (!res.ok) break;
+        const pageRepos = await res.json();
+        if (!Array.isArray(pageRepos) || pageRepos.length === 0) break;
+        repos = repos.concat(pageRepos);
+        page += 1;
+        if (pageRepos.length < 100) break;
+      }
+    } catch {
+      // ignore — leave repos empty
+    }
+
+    // Clear old repos for this user, then insert fresh.
+    await this.pool.query('DELETE FROM git_branches WHERE repository_id IN (SELECT id FROM git_repositories WHERE user_id = $1)', [userId]);
+    await this.pool.query('DELETE FROM git_repositories WHERE user_id = $1', [userId]);
+
+    for (const repo of repos) {
+      const repoId = `repo_${repo.id}`;
+      await this.pool.query(
+        'INSERT INTO git_repositories (id, user_id, full_name, private, default_branch, updated_at, project_id) VALUES ($1,$2,$3,$4,$5,$6,NULL)',
+        [repoId, userId, repo.full_name, Boolean(repo.private), repo.default_branch, repo.updated_at],
+      );
+      await this.syncGitHubBranches(repoId, accessToken, repo.full_name);
+    }
+
+    // Record when this user's repositories were last synced from GitHub.
+    await this.pool.query(
+      'UPDATE git_connections SET last_synced_at = $1 WHERE user_id = $2',
+      [new Date().toISOString(), userId],
+    );
+  }
+
+  /** Pull branches for one repository from GitHub. */
+  private async syncGitHubBranches(repoId: string, accessToken: string, fullName: string): Promise<void> {
+    const [owner, name] = fullName.split('/');
+    try {
+      const res = await fetch(`https://api.github.com/repos/${owner}/${name}/branches?per_page=100`, {
+        headers: { Authorization: `Bearer ${accessToken}`, 'User-Agent': 'deplogram-backend', Accept: 'application/vnd.github+json' },
+      });
+      if (!res.ok) return;
+      const branches = await res.json();
+      if (!Array.isArray(branches)) return;
+      for (const b of branches) {
+        await this.pool.query(
+          'INSERT INTO git_branches (repository_id, name, commit_sha, commit_message) VALUES ($1,$2,$3,$4)',
+          [repoId, b.name, b.commit?.sha ?? '', b.commit?.commit?.message ?? ''],
+        );
+      }
+    } catch {
+      // ignore
+    }
   }
 
   private githubCallbackUrl(): string {
@@ -1238,17 +1600,17 @@ export class PostgresDatabase implements Database {
     const { rows } = await this.pool.query('SELECT * FROM codepads WHERE id = $1 LIMIT 1', [id]);
     if (rows.length === 0) return undefined;
     const r = rows[0];
-    return { id: r.id, name: r.name, runtime: r.runtime, entry: r.entry, projectId: r.project_id ?? null, updatedAt: r.updated_at, files: Array.isArray(r.files) ? r.files : [] };
+    return { id: r.id, userId: r.user_id, name: r.name, runtime: r.runtime, entry: r.entry, projectId: r.project_id ?? null, updatedAt: r.updated_at, files: Array.isArray(r.files) ? r.files : [] };
   }
 
-  async createPad(userId: string, name: string, template: 'static' | 'node' | 'python'): Promise<CodePad> {
+  async createPad(userId: string, name: string, template: string): Promise<CodePad> {
     const runtime = template;
     const entry = runtime === 'static' ? 'index.html' : runtime === 'node' ? 'index.js' : 'main.py';
     const files = this.initialPadFiles(runtime, entry);
     const id = newId('pad');
     const now = isoNow();
-    await this.pool.query('INSERT INTO codepads (id, name, runtime, entry, project_id, updated_at, files) VALUES ($1,$2,$3,$4,NULL,$5,$6)', [id, name, runtime, entry, now, JSON.stringify(files)]);
-    return { id, name, runtime, entry, projectId: null, updatedAt: now, files };
+    await this.pool.query('INSERT INTO codepads (id, name, runtime, entry, project_id, user_id, updated_at, files) VALUES ($1,$2,$3,$4,NULL,$5,$6,$7)', [id, name, runtime, entry, userId, now, JSON.stringify(files)]);
+    return { id, userId, name, runtime, entry, projectId: null, updatedAt: now, files };
   }
 
   private initialPadFiles(runtime: string, entry: string): CodePadFile[] {
@@ -1337,6 +1699,15 @@ export class PostgresDatabase implements Database {
     return { lines: due.filter((l) => l.n > after), done, exitCode: done ? run.exit_code : null };
   }
 
+  async ownsRun(userId: string, runId: string): Promise<boolean> {
+    const { rows } = await this.pool.query('SELECT pad_id FROM codepad_runs WHERE id = $1 LIMIT 1', [runId]);
+    if (rows.length === 0) return false;
+    const padId = rows[0].pad_id;
+    const { rows: padRows } = await this.pool.query('SELECT user_id FROM codepad_pads WHERE id = $1 LIMIT 1', [padId]);
+    if (padRows.length === 0) return false;
+    return padRows[0].user_id === userId;
+  }
+
   async deployPad(id: string): Promise<{ project: ProjectSummary; deployment: Deployment } | undefined> {
     const pad = await this.getPad(id);
     if (!pad) return undefined;
@@ -1380,13 +1751,13 @@ export class PostgresDatabase implements Database {
   async getStorageList(path: string): Promise<{ path: string; items: StorageItem[]; public: boolean; publicFrom: string | null } | undefined> {
     const exists = path === '' || (await this.pool.query('SELECT 1 FROM storage_items WHERE path = $1 AND kind = $2 LIMIT 1', [path, 'folder'])).rows.length > 0;
     if (!exists) return undefined;
-    const { rows } = await this.pool.query('SELECT * FROM storage_items WHERE path LIKE $1 AND kind = $2', [path === '' ? '%' : path + '/%', 'folder']);
-    // direct children only
+    const { rows } = await this.pool.query('SELECT * FROM storage_items');
     const prefix = path === '' ? '' : `${path}/`;
     const items: StorageItem[] = [];
     for (const row of rows) {
+      if (!String(row.path).startsWith(prefix)) continue;
       const rel = row.path.slice(prefix.length);
-      if (rel.includes('/')) continue;
+      if (rel === '' || rel.includes('/')) continue;
       items.push(this.storageItemRowToDto(row));
     }
     const publicFrom = await this.storagePublicFrom(path);
@@ -1507,7 +1878,13 @@ export class PostgresDatabase implements Database {
       return { url: null, text: text && text.length > limit ? text.slice(0, limit) : text, truncated: Boolean(text && text.length > limit) };
     }
     const contentRow = content.rows[0];
-    return { url: contentRow?.url ?? row.public_url ?? null, text: null, truncated: false };
+    let url: string | null = contentRow?.url ?? row.public_url ?? null;
+    // Binary previews are served inline from the stored bytes when the row has
+    // no external object-storage URL (small files only, to keep the response sane).
+    if (!url && contentRow?.bytes && Number(contentRow.bytes.length) <= 8 * 1024 * 1024) {
+      url = `data:${row.content_type || 'application/octet-stream'};base64,${Buffer.from(contentRow.bytes).toString('base64')}`;
+    }
+    return { url, text: null, truncated: false };
   }
 
   async createStorageLink(path: string, expiresIn: '1h' | '1d' | '7d'): Promise<{ url: string; expiresAt: string } | undefined> {
@@ -1518,6 +1895,24 @@ export class PostgresDatabase implements Database {
     const url = `https://files.dpl.app/${encodeURI(path)}?token=${token}`;
     await this.pool.query('INSERT INTO storage_links (token, path, size, content_type) VALUES ($1,$2,0,$3)', [token, path, 'application/octet-stream']);
     return { url, expiresAt: new Date(Date.now() + ms).toISOString() };
+  }
+
+  async getStorageUsage(workspaceId: string): Promise<number> {
+    const { rows } = await this.pool.query('SELECT COALESCE(SUM(size), 0) as total FROM storage_items WHERE path LIKE $1', [`${workspaceId}/%`]);
+    return Number(rows[0].total);
+  }
+
+  async downloadStorage(path: string): Promise<{ bytes: Buffer | null; contentType: string | null; name: string | null } | undefined> {
+    const { rows } = await this.pool.query('SELECT name, content_type FROM storage_items WHERE path = $1 AND kind = $2 LIMIT 1', [path, 'file']);
+    if (rows.length === 0) return undefined;
+    const item = rows[0];
+    const { rows: contentRows } = await this.pool.query('SELECT bytes FROM storage_contents WHERE path = $1 LIMIT 1', [path]);
+    const bytes = contentRows.length > 0 && contentRows[0].bytes ? Buffer.from(contentRows[0].bytes) : null;
+    return {
+      bytes,
+      contentType: item.content_type ?? null,
+      name: item.name,
+    };
   }
 
   private storageItemRowToDto(row: any): StorageItem {
@@ -1561,12 +1956,13 @@ export class PostgresDatabase implements Database {
   }
 
   private async getStorageListSync(path: string): Promise<{ path: string; items: StorageItem[]; public: boolean; publicFrom: string | null }> {
-    const { rows } = await this.pool.query("SELECT * FROM storage_items WHERE path LIKE $1 AND kind = $2", [path === '' ? '%' : path + '/%', 'folder']);
+    const { rows } = await this.pool.query('SELECT * FROM storage_items');
     const prefix = path === '' ? '' : `${path}/`;
     const items: StorageItem[] = [];
     for (const row of rows) {
+      if (!String(row.path).startsWith(prefix)) continue;
       const rel = row.path.slice(prefix.length);
-      if (rel.includes('/')) continue;
+      if (rel === '' || rel.includes('/')) continue;
       items.push(this.storageItemRowToDto(row));
     }
     return { path, items, public: false, publicFrom: null };
@@ -1578,8 +1974,43 @@ export class PostgresDatabase implements Database {
     return type.startsWith('text/') || /json|xml|javascript|yaml/.test(type) || ['md','txt','csv','json','js','ts','py','html','css','sql','yml','yaml','env'].includes(ext);
   }
 
-  private addStorageFile(path: string, size: number, contentType: string, bytes: ArrayBuffer | null): Promise<StorageItem> {
-    throw new Error('addStorageFile not implemented in PostgresDatabase');
+  private async addStorageFile(path: string, size: number, contentType: string, bytes: ArrayBuffer | null): Promise<StorageItem> {
+    const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
+    const taken = new Set((await this.getStorageListSync(parent)).items.map((item) => item.name));
+    let name = path.split('/').pop() || 'file';
+    if (taken.has(name)) {
+      const dot = name.lastIndexOf('.');
+      const [base, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ''];
+      let n = 1;
+      while (taken.has(`${base} (${n})${ext}`)) n += 1;
+      name = `${base} (${n})${ext}`;
+    }
+    const full = parent ? `${parent}/${name}` : name;
+    const now = isoNow();
+    const buffer = bytes ? Buffer.from(bytes) : null;
+    const isText = this.storageItemIsTextLike({ name, contentType });
+    const text = isText && buffer && buffer.byteLength < 2_000_000 ? buffer.toString('utf8') : null;
+    await this.pool.query(
+      'INSERT INTO storage_items (path, kind, name, size, content_type, items, created_at, updated_at, thumbnail_url, public, public_url) VALUES ($1,$2,$3,$4,$5,NULL,$6,$6,NULL,FALSE,NULL)',
+      [full, 'file', name, size, contentType, now],
+    );
+    await this.pool.query(
+      'INSERT INTO storage_contents (path, bytes, text, url) VALUES ($1,$2,$3,$4)',
+      [full, buffer, text, null],
+    );
+    return this.storageItemRowToDto({
+      path: full,
+      kind: 'file',
+      name,
+      size,
+      content_type: contentType,
+      items: null,
+      created_at: now,
+      updated_at: now,
+      thumbnail_url: null,
+      public: false,
+      public_url: null,
+    });
   }
 
   // ── webhooks ─────────────────────────────────────────────────────────────────
